@@ -31,6 +31,7 @@ impl OpenRouterProvider {
 fn access_method(auth: &ProviderAuth, api_base: &str) -> jcode_provider_core::ServingAuth {
     use jcode_base::subscription_catalog::{DEFAULT_JCODE_API_BASE, JCODE_API_KEY_ENV};
     match auth {
+        ProviderAuth::WithHeaders { auth, .. } => access_method(auth, api_base),
         ProviderAuth::None { .. } => ServingAuth::NoAuth,
         ProviderAuth::GrokCli { .. } => ServingAuth::Oidc,
         ProviderAuth::AzureEntra { .. } => ServingAuth::EntraId,
