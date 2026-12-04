@@ -502,7 +502,7 @@ fn test_on_auth_changed_hot_initializes_copilot_and_marks_routes_available() {
 }
 
 #[test]
-fn test_startup_initializes_antigravity_from_official_cli() {
+fn test_startup_initializes_antigravity_when_cached_tokens_are_expired() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         let _enter = runtime.enter();
@@ -521,7 +521,6 @@ fn test_startup_initializes_antigravity_from_official_cli() {
             project_id: None,
         })
         .expect("save expired antigravity auth");
-        crate::env::set_var("JCODE_ANTIGRAVITY_CLI", std::env::current_exe().unwrap());
 
         let auth_status = crate::auth::AuthStatus::check_fast();
         let provider = MultiProvider::from_auth_status(auth_status);
@@ -534,7 +533,7 @@ fn test_startup_initializes_antigravity_from_official_cli() {
 }
 
 #[test]
-fn test_on_auth_changed_hot_initializes_antigravity_from_official_cli() {
+fn test_on_auth_changed_hot_initializes_antigravity_when_tokens_exist_but_are_expired() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         let _enter = runtime.enter();
@@ -553,7 +552,6 @@ fn test_on_auth_changed_hot_initializes_antigravity_from_official_cli() {
             project_id: None,
         })
         .expect("save expired antigravity auth");
-        crate::env::set_var("JCODE_ANTIGRAVITY_CLI", std::env::current_exe().unwrap());
 
         let provider = MultiProvider {
             anthropic: RwLock::new(None),
