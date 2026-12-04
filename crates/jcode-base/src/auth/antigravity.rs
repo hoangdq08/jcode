@@ -56,6 +56,12 @@ pub async fn login_official_cli(no_browser: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[path = "antigravity_cockpit.rs"]
+mod cockpit;
+pub use cockpit::{
+    account_tokens_path, accounts_dir, active_cockpit_email, list_saved_account_emails,
+};
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Write};
@@ -187,6 +193,25 @@ pub fn tokens_path() -> Result<std::path::PathBuf> {
 
 pub fn load_tokens() -> Result<AntigravityTokens> {
     let path = tokens_path()?;
+    if let Some(cockpit_email) = cockpit::active_cockpit_email() {
+        if let Some(tokens) = cockpit::load_account_tokens(&cockpit_email) {
+            return Ok(tokens);
+        }
+        if path.exists() {
+            crate::storage::harden_secret_file_permissions(&path);
+            if let Ok(default_tokens) = crate::storage::read_json::<AntigravityTokens>(&path)
+                && default_tokens
+                    .email
+                    .as_deref()
+                    .and_then(cockpit::normalize_email)
+                    .as_deref()
+                    == Some(cockpit_email.as_str())
+            {
+                return Ok(default_tokens);
+            }
+        }
+    }
+
     if path.exists() {
         crate::storage::harden_secret_file_permissions(&path);
         return crate::storage::read_json(&path).map_err(|_| {
@@ -211,7 +236,19 @@ pub fn load_tokens() -> Result<AntigravityTokens> {
 
 pub fn save_tokens(tokens: &AntigravityTokens) -> Result<()> {
     let path = tokens_path()?;
-    crate::storage::write_json_secret(&path, tokens)
+    cockpit::preserve_existing_default_account(&path, tokens.email.as_deref())?;
+    crate::storage::write_json_secret(&path, tokens)?;
+    cockpit::save_account_tokens(tokens)?;
+    Ok(())
+}
+
+fn save_refreshed_tokens(tokens: &AntigravityTokens) -> Result<()> {
+    cockpit::save_account_tokens(tokens)?;
+    let path = tokens_path()?;
+    if cockpit::should_update_default_on_refresh(&path, tokens.email.as_deref()) {
+        crate::storage::write_json_secret(&path, tokens)?;
+    }
+    Ok(())
 }
 
 pub fn has_cached_auth() -> bool {
@@ -230,9 +267,20 @@ pub async fn load_or_refresh_tokens() -> Result<AntigravityTokens> {
 /// Refresh Antigravity OAuth tokens, serialized via the refresh coordinator
 /// so concurrent callers do not race the token endpoint and the stored file.
 pub async fn refresh_tokens(tokens: &AntigravityTokens) -> Result<AntigravityTokens> {
+    let target_email = tokens.email.as_deref().and_then(cockpit::normalize_email);
+    let key = match target_email.as_deref() {
+        Some(email) => format!("antigravity:{email}"),
+        None => "antigravity".to_string(),
+    };
     crate::auth::refresh_coordinator::single_flight(
-        "antigravity".to_string(),
-        || load_tokens().ok(),
+        key,
+        {
+            let target_email = target_email.clone();
+            move || match target_email.as_deref() {
+                Some(email) => cockpit::load_account_tokens(email).or_else(|| load_tokens().ok()),
+                None => load_tokens().ok(),
+            }
+        },
         |stored: &AntigravityTokens| !stored.is_expired(),
         {
             let observed = tokens.clone();
@@ -271,7 +319,7 @@ async fn refresh_tokens_uncoordinated(tokens: &AntigravityTokens) -> Result<Anti
             refreshed.project_id = fetch_project_id(&refreshed.access_token).await.ok();
         }
 
-        save_tokens(&refreshed)?;
+        save_refreshed_tokens(&refreshed)?;
         Ok(refreshed)
     }
     .await;
