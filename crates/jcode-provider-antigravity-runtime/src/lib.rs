@@ -17,6 +17,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 
+mod history_sync;
 mod transport;
 use transport::Agent;
 
@@ -262,8 +263,46 @@ impl Provider for AntigravityProvider {
                     }
                     let (_, _, agent) = slot.as_mut().context("Missing ACP agent")?;
                     agent.validate_prompt(&task)?;
+                    let sync_plan = if binding.0.is_empty() {
+                        None
+                    } else {
+                        let app_session = binding.0.clone();
+                        let synced = agent.synced_visible_messages();
+                        let current_text = history_sync::extract_task_text(&task);
+                        tokio::task::spawn_blocking(move || {
+                            history_sync::build_history_sync_plan(
+                                &app_session,
+                                synced,
+                                &current_text,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    let effective_task = if let Some(prefix) =
+                        sync_plan.as_ref().and_then(|plan| plan.prefix_text.as_deref())
+                    {
+                        let merged = history_sync::apply_history_sync_prefix(&task, prefix);
+                        ensure!(
+                            serde_json::to_vec(&merged)?.len() <= transport::MAX_PROMPT_BYTES,
+                            "Antigravity ACP prompt exceeds 24 MiB limit"
+                        );
+                        merged
+                    } else {
+                        task
+                    };
                     prompt_started = true;
-                    agent.prompt(&model, &task, &tx).await
+                    agent.prompt(&model, &effective_task, &tx).await?;
+                    if let Some(plan) = sync_plan
+                        && let Err(error) =
+                            agent.record_synced_visible_messages(plan.next_synced_visible_messages)
+                    {
+                        jcode_base::logging::warn(&format!(
+                            "Failed to persist Antigravity ACP history sync cursor: {error}"
+                        ));
+                    }
+                    Ok(())
                 } => result
             };
             if let Err(error) = result {

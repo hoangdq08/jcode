@@ -8,6 +8,8 @@ pub(super) struct Agent {
     _child: Child,
     rpc: Rpc<ChildStdout, ChildStdin>,
     session: String,
+    mapping: Option<SessionMapping>,
+    synced_visible_messages: usize,
     pub catalog: CatalogSnapshot,
     pub can_restore: bool,
     // ACP agents may omit model selection entirely. Do not invent an empty ID
@@ -99,7 +101,7 @@ impl Agent {
             "Unsupported ACP protocol version"
         );
         let load_session = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
-        let (session, result) = if let Some(session) = saved {
+        let (session, synced_visible_messages, result) = if let Some(saved) = saved {
             ensure!(
                 load_session,
                 "Antigravity ACP has saved conversation context but this agent does not advertise loadSession. Cannot safely resume. Use an agent supporting session/load or start a new Jcode session"
@@ -108,11 +110,11 @@ impl Agent {
             // Drain them for protocol correctness, never forward them as new output.
             let result = rpc.request(
                 "session/load",
-                json!({"sessionId":session,"cwd":cwd.to_str().context("ACP cwd must be UTF-8")?,"mcpServers":[]}),
-                Some(&session),
+                json!({"sessionId":saved.session_id,"cwd":cwd.to_str().context("ACP cwd must be UTF-8")?,"mcpServers":[]}),
+                Some(&saved.session_id),
                 None,
             ).await.context("Restore Antigravity ACP conversation with session/load. Existing context was preserved, no new prompt was sent")?;
-            (session, result)
+            (saved.session_id, saved.synced_visible_messages, result)
         } else {
             let result = rpc
                 .request(
@@ -129,23 +131,39 @@ impl Agent {
                 .to_owned();
             // Must be durable before the first prompt (including cancellation while streaming).
             if let Some(mapping) = &mapping {
-                mapping.save(&session)?;
+                mapping.save(&session, 0)?;
             }
-            (session, result)
+            (session, 0, result)
         };
         let (catalog, model_option) = catalog(&result)?;
         let selected = catalog.default_model_id.clone();
+        let can_restore = load_session && mapping.is_some();
         Ok(Self {
             _child: child,
             rpc,
             session,
+            mapping,
+            synced_visible_messages,
             catalog,
-            can_restore: load_session && mapping.is_some(),
+            can_restore,
             selected,
             model_option,
             legacy_models: result["models"].is_object(),
             supports_images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
         })
+    }
+    pub fn synced_visible_messages(&self) -> usize {
+        self.synced_visible_messages
+    }
+    pub fn record_synced_visible_messages(&mut self, count: usize) -> Result<()> {
+        if count <= self.synced_visible_messages {
+            return Ok(());
+        }
+        self.synced_visible_messages = count;
+        if let Some(mapping) = &self.mapping {
+            mapping.save(&self.session, count)?;
+        }
+        Ok(())
     }
     /// Validate locally before sending any session RPC, so a rejected attachment
     /// cannot discard a healthy conversation on agents without session/load.
@@ -435,6 +453,11 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
     }
 }
 
+struct SavedSession {
+    session_id: String,
+    synced_visible_messages: usize,
+}
+
 /// Only public ACP identifiers and their exact scope are persisted, never credentials.
 struct SessionMapping {
     path: std::path::PathBuf,
@@ -459,7 +482,7 @@ impl SessionMapping {
             scope,
         })
     }
-    fn read(&self) -> Result<Option<String>> {
+    fn read(&self) -> Result<Option<SavedSession>> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -477,13 +500,21 @@ impl SessionMapping {
             .as_str()
             .filter(|s| !s.is_empty())
             .context("Saved Antigravity ACP session mapping omitted sessionId")?;
-        Ok(Some(session.into()))
+        let synced_visible_messages = value
+            .get("syncedVisibleMessages")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        Ok(Some(SavedSession {
+            session_id: session.into(),
+            synced_visible_messages,
+        }))
     }
-    fn save(&self, session: &str) -> Result<()> {
-        jcode_base::storage::write_json_secret(
-            &self.path,
-            &json!({"version":1,"scope":self.scope,"sessionId":session}),
-        )
-        .context("Persist Antigravity ACP session before sending prompt")
+    fn save(&self, session: &str, synced_visible_messages: usize) -> Result<()> {
+        let mut payload = json!({"version":1,"scope":self.scope,"sessionId":session});
+        if synced_visible_messages > 0 {
+            payload["syncedVisibleMessages"] = json!(synced_visible_messages);
+        }
+        jcode_base::storage::write_json_secret(&self.path, &payload)
+            .context("Persist Antigravity ACP session before sending prompt")
     }
 }
