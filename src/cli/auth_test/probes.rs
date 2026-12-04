@@ -32,8 +32,7 @@ fn generic_credential_paths_for_provider(
             {
                 vec![config_dir.join(env_file)]
             } else {
-                let resolved =
-                    crate::provider_catalog::resolve_openai_compatible_profile(profile);
+                let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
                 vec![config_dir.join(resolved.env_file)]
             }
         }
@@ -200,11 +199,32 @@ async fn probe_gemini_auth(report: &mut AuthTestProviderReport) {
 }
 
 async fn probe_antigravity_auth(report: &mut AuthTestProviderReport) {
-    let path = crate::auth::antigravity::official_cli_path();
-    report.push_step("official_cli_probe", path.is_some(), match path {
-        Some(path) => format!("Official Antigravity CLI found: {}. Authentication is managed by `agy acp --login`; no private API probe was performed.", path.display()),
-        None => "Install the official `agy` CLI or set JCODE_ANTIGRAVITY_CLI, then run `agy acp --login`.".to_string(),
-    });
+    if push_result_step(
+        report,
+        "credential_probe",
+        crate::auth::antigravity::load_tokens(),
+        |tokens| {
+            format!(
+                "Loaded Antigravity OAuth tokens{} (expires_at={}).",
+                auth_email_suffix(tokens.email.as_deref()),
+                tokens.expires_at
+            )
+        },
+    )
+    .is_some()
+    {
+        push_result_step(
+            report,
+            "refresh_probe",
+            crate::auth::antigravity::load_or_refresh_tokens().await,
+            |tokens| {
+                format!(
+                    "Antigravity token load/refresh succeeded (expires_at={}).",
+                    tokens.expires_at
+                )
+            },
+        );
+    }
 }
 
 async fn probe_google_auth(report: &mut AuthTestProviderReport) {
