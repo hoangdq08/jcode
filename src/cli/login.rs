@@ -1062,6 +1062,14 @@ async fn login_antigravity_flow(no_browser: bool) -> Result<()> {
     if let Some(project_id) = tokens.project_id.as_deref() {
         eprintln!("Resolved Antigravity project: {}", project_id);
     }
+    let saved = crate::auth::antigravity::list_saved_account_emails();
+    if !saved.is_empty() {
+        eprintln!(
+            "Saved Antigravity accounts ({} — auto-follows Cockpit active email): {}",
+            saved.len(),
+            saved.join(", ")
+        );
+    }
     crate::telemetry::record_auth_success("antigravity", "oauth");
     Ok(())
 }
