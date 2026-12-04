@@ -615,3 +615,34 @@ fn antigravity_acp_switch_preserves_runtime_for_shared_model_names() {
         RuntimeKey::Antigravity
     );
 }
+
+#[test]
+fn antigravity_acp_route_selection_is_a_first_class_runtime() {
+    let selection = RouteSelection::from_model_route(&ModelRoute {
+        model: "gemini-4-carbon".to_string(),
+        provider: "Antigravity".to_string(),
+        api_method: "acp".to_string(),
+        available: true,
+        detail: "Official agy agent".to_string(),
+        cheapness: None,
+        usage: None,
+    });
+    assert_eq!(selection.runtime_key, RuntimeKey::Antigravity);
+    assert_eq!(selection.runtime_key.stable_id(), "antigravity");
+    assert_eq!(selection.routed_model_spec(), "antigravity:gemini-4-carbon");
+    assert_eq!(ModelRouteApiMethod::parse("acp").display_label(), "acp");
+
+    let prefixed = RouteSelection::from_model_route(&ModelRoute {
+        model: "antigravity:gemini-4-neon-high".to_string(),
+        provider: "Antigravity".to_string(),
+        api_method: "acp".to_string(),
+        available: true,
+        detail: String::new(),
+        cheapness: None,
+        usage: None,
+    });
+    assert_eq!(
+        prefixed.routed_model_spec(),
+        "antigravity:gemini-4-neon-high"
+    );
+}

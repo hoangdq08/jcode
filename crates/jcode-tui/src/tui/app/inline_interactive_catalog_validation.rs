@@ -66,5 +66,9 @@ pub(super) fn remote_model_catalog_snapshot_is_safe(
             && (remote_catalog_api_method_is_safe(&route.api_method)
                 || (route.api_method == "acp"
                     && route.provider.eq_ignore_ascii_case("antigravity")))
+            && (!matches!(
+                route.api_method_kind(),
+                crate::provider::ModelRouteApiMethod::AntigravityAcp
+            ) || route.provider.eq_ignore_ascii_case("antigravity"))
     })
 }

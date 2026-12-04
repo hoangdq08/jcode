@@ -951,6 +951,14 @@ impl RuntimeKey {
             ModelRouteApiMethod::Bedrock => Self::Bedrock,
             ModelRouteApiMethod::CodeAssistOAuth => Self::CodeAssistOAuth,
             ModelRouteApiMethod::AntigravityHttps => Self::Antigravity,
+            ModelRouteApiMethod::AntigravityAcp
+                if provider_label.eq_ignore_ascii_case("Antigravity") =>
+            {
+                Self::Antigravity
+            }
+            ModelRouteApiMethod::AntigravityAcp => Self::Other {
+                method: "acp".to_string(),
+            },
             ModelRouteApiMethod::RemoteCatalog => Self::RemoteCatalog,
             ModelRouteApiMethod::Current => Self::Current,
             ModelRouteApiMethod::GrokBuild => Self::GrokBuild,
@@ -1070,7 +1078,10 @@ impl RouteSelection {
             RuntimeKey::Copilot => format!("copilot:{model}"),
             RuntimeKey::Cursor => format!("cursor:{model}"),
             RuntimeKey::Bedrock => format!("bedrock:{model}"),
-            RuntimeKey::Antigravity => format!("antigravity:{model}"),
+            RuntimeKey::Antigravity => {
+                let bare = strip_own_model_prefix(model, "antigravity:");
+                format!("antigravity:{bare}")
+            }
             RuntimeKey::GrokBuild => grok_build_model_spec(model),
             RuntimeKey::Gemini
             | RuntimeKey::CodeAssistOAuth
@@ -1121,6 +1132,7 @@ pub enum ModelRouteApiMethod {
     Bedrock,
     CodeAssistOAuth,
     AntigravityHttps,
+    AntigravityAcp,
     RemoteCatalog,
     Current,
     GrokBuild,
@@ -1175,6 +1187,7 @@ impl ModelRouteApiMethod {
             "bedrock" => Self::Bedrock,
             "code-assist-oauth" => Self::CodeAssistOAuth,
             "https" => Self::AntigravityHttps,
+            "acp" | "antigravity-acp" => Self::AntigravityAcp,
             "remote-catalog" => Self::RemoteCatalog,
             "current" => Self::Current,
             _ => {
@@ -1244,6 +1257,7 @@ impl ModelRouteApiMethod {
             Self::Cursor => "cursor".to_string(),
             Self::Bedrock => "bedrock".to_string(),
             Self::AntigravityHttps => "https".to_string(),
+            Self::AntigravityAcp => "acp".to_string(),
             Self::RemoteCatalog => "remote-catalog".to_string(),
             Self::Current => "current".to_string(),
             Self::GrokBuild => "grok-build-acp".to_string(),
