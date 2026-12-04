@@ -516,6 +516,45 @@ fn no_serverless_overrides_serverless_default() {
     ));
 }
 
+#[test]
+fn serverless_default_preserves_explicit_settings_and_requires_token_for_fallback() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", home.path());
+    let _env = jcode_env::EnvVarGuard::remove("JCODE_SERVERLESS");
+    let _token = jcode_env::EnvVarGuard::remove("JCODE_API_KEY");
+    let path = home.path().join("config.toml");
+
+    std::fs::write(&path, "[features]\n").unwrap();
+    assert!(
+        !serverless_default_enabled(),
+        "no implicit cloud without token"
+    );
+    {
+        let _token = jcode_env::EnvVarGuard::set("JCODE_API_KEY", "fixture-token");
+        assert!(
+            serverless_default_enabled(),
+            "token enables the fork fallback"
+        );
+        std::fs::write(&path, "[features]\nserverless = false\n").unwrap();
+        assert!(
+            !serverless_default_enabled(),
+            "saved opt-out wins over token"
+        );
+        let _env = jcode_env::EnvVarGuard::set("JCODE_SERVERLESS", "1");
+        assert!(serverless_default_enabled(), "env opt-in wins over config");
+    }
+    std::fs::write(&path, "[features]\nserverless = true\n").unwrap();
+    assert!(
+        serverless_default_enabled(),
+        "saved explicit opt-in is preserved"
+    );
+    for value in ["", "0", "false", "no", "off", " FALSE "] {
+        let _env = jcode_env::EnvVarGuard::set("JCODE_SERVERLESS", value);
+        assert!(!serverless_default_enabled(), "env opt-out {value:?} wins");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn serverless_api_startup_waits_for_owned_daemon() {

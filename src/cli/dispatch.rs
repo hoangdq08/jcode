@@ -1314,7 +1314,7 @@ fn serverless_default_enabled() -> bool {
         None => crate::config::Config::load()
             .features
             .serverless
-            .unwrap_or(false),
+            .unwrap_or_else(|| crate::subscription_catalog::configured_api_key().is_some()),
     }
 }
 
