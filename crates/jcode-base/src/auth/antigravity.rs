@@ -59,7 +59,7 @@ pub async fn login_official_cli(no_browser: bool) -> anyhow::Result<()> {
 #[path = "antigravity_cockpit.rs"]
 mod cockpit;
 pub use cockpit::{
-    account_tokens_path, accounts_dir, active_cockpit_email, list_saved_account_emails,
+    account_tokens_path, accounts_dir, active_cockpit_email, imports_dir, list_saved_account_emails,
 };
 
 use anyhow::{Context, Result};
@@ -209,6 +209,9 @@ pub fn load_tokens() -> Result<AntigravityTokens> {
             {
                 return Ok(default_tokens);
             }
+        }
+        if let Some(tokens) = cockpit::try_auto_import_account(&cockpit_email) {
+            return Ok(tokens);
         }
     }
 
