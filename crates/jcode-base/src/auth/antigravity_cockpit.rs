@@ -2,13 +2,30 @@ use super::AntigravityTokens;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 const COCKPIT_DIR_ENV: &str = "JCODE_COCKPIT_DIR";
 const COCKPIT_SYNC_ENV: &str = "JCODE_COCKPIT_SYNC";
+const IMPORT_DIRS_ENV: &str = "JCODE_ANTIGRAVITY_IMPORT_DIRS";
+const SCAN_DOWNLOADS_ENV: &str = "JCODE_ANTIGRAVITY_SCAN_DOWNLOADS";
+const MAX_IMPORT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+type CandidateFileFingerprint = (PathBuf, Option<SystemTime>, u64);
+
+struct AutoImportMissCache {
+    email: String,
+    fingerprint: Vec<CandidateFileFingerprint>,
+}
+
+static AUTO_IMPORT_MISS_CACHE: Mutex<Option<AutoImportMissCache>> = Mutex::new(None);
 
 pub fn accounts_dir() -> Result<PathBuf> {
     Ok(crate::storage::jcode_dir()?.join("antigravity-accounts"))
+}
+
+pub fn imports_dir() -> Result<PathBuf> {
+    Ok(crate::storage::jcode_dir()?.join("antigravity-imports"))
 }
 
 pub(super) fn normalize_email(email: &str) -> Option<String> {
@@ -129,19 +146,19 @@ pub fn active_cockpit_email() -> Option<String> {
 }
 
 fn cockpit_dir() -> Option<PathBuf> {
-    if let Some(flag) = std::env::var(COCKPIT_SYNC_ENV).ok() {
+    if let Some(flag) = jcode_env::var(COCKPIT_SYNC_ENV).ok() {
         let lower = flag.trim().to_ascii_lowercase();
         if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
             return None;
         }
     }
-    if let Some(override_dir) = std::env::var_os(COCKPIT_DIR_ENV) {
+    if let Some(override_dir) = jcode_env::var_os(COCKPIT_DIR_ENV) {
         let path = PathBuf::from(override_dir);
         return (!path.as_os_str().is_empty() && path.is_dir()).then_some(path);
     }
     if cfg!(test)
-        || std::env::var_os("JCODE_HOME").is_some()
-        || std::env::var_os("JCODE_TEST_SESSION").is_some()
+        || jcode_env::var_os("JCODE_HOME").is_some()
+        || jcode_env::var_os("JCODE_TEST_SESSION").is_some()
     {
         return None;
     }
@@ -224,6 +241,295 @@ pub(super) fn active_cockpit_email_in_dir(dir: &Path) -> Option<String> {
     None
 }
 
+fn downloads_scan_enabled() -> bool {
+    if let Ok(flag) = jcode_env::var(SCAN_DOWNLOADS_ENV) {
+        let lower = flag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    !(cfg!(test)
+        || jcode_env::var_os("JCODE_HOME").is_some()
+        || jcode_env::var_os("JCODE_TEST_SESSION").is_some())
+}
+
+fn auto_import_sources() -> Vec<PathBuf> {
+    let mut sources = Vec::new();
+    if let Some(raw) = jcode_env::var_os(IMPORT_DIRS_ENV) {
+        for path in std::env::split_paths(&raw) {
+            if !path.as_os_str().is_empty() && !sources.contains(&path) {
+                sources.push(path);
+            }
+        }
+    }
+    if let Ok(dir) = imports_dir()
+        && !sources.contains(&dir)
+    {
+        sources.push(dir);
+    }
+    if downloads_scan_enabled()
+        && let Ok(downloads) = crate::storage::user_home_path("Downloads")
+        && !sources.contains(&downloads)
+    {
+        sources.push(downloads);
+    }
+    sources
+}
+
+fn collect_candidate_json_files(sources: &[PathBuf]) -> Vec<CandidateFileFingerprint> {
+    let mut files = Vec::new();
+    for source in sources {
+        if source.is_file() {
+            if let Ok(meta) = std::fs::metadata(source) {
+                let size = meta.len();
+                if (1..=MAX_IMPORT_FILE_BYTES).contains(&size) {
+                    files.push((source.clone(), meta.modified().ok(), size));
+                }
+            }
+            continue;
+        }
+        if !source.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(source) else {
+            continue;
+        };
+        let mut dir_files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_json = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !is_json {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            if !(1..=MAX_IMPORT_FILE_BYTES).contains(&size) {
+                continue;
+            }
+            dir_files.push((path, meta.modified().ok(), size));
+        }
+        // Newest JSON files first within each source directory.
+        dir_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        files.extend(dir_files);
+    }
+    files
+}
+
+fn first_non_empty_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn first_i64(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        let value = obj.get(*key)?;
+        value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+fn normalize_expires_at_ms(raw: Option<i64>, access_token: &str) -> i64 {
+    if access_token.is_empty() {
+        return 0;
+    }
+    match raw {
+        Some(ts) if ts > 0 && ts < 1_000_000_000_000 => ts.saturating_mul(1000),
+        Some(ts) if ts > 0 => ts,
+        _ => 0,
+    }
+}
+
+fn parse_import_entry(value: &serde_json::Value) -> Option<AntigravityTokens> {
+    let obj = value.as_object()?;
+    let token_obj = obj.get("token").and_then(|v| v.as_object());
+
+    let email = first_non_empty_str(
+        obj,
+        &[
+            "email",
+            "account_email",
+            "accountEmail",
+            "user_email",
+            "userEmail",
+        ],
+    )
+    .or_else(|| {
+        token_obj.and_then(|t| {
+            first_non_empty_str(
+                t,
+                &[
+                    "email",
+                    "account_email",
+                    "accountEmail",
+                    "user_email",
+                    "userEmail",
+                ],
+            )
+        })
+    })
+    .and_then(normalize_email)?;
+
+    let refresh_token = first_non_empty_str(obj, &["refresh_token", "refreshToken"])
+        .or_else(|| {
+            token_obj.and_then(|t| first_non_empty_str(t, &["refresh_token", "refreshToken"]))
+        })?
+        .to_string();
+
+    let access_token = first_non_empty_str(obj, &["access_token", "accessToken"])
+        .or_else(|| {
+            token_obj.and_then(|t| first_non_empty_str(t, &["access_token", "accessToken"]))
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let raw_expires = first_i64(
+        obj,
+        &[
+            "expires_at",
+            "expiresAt",
+            "expiry_timestamp",
+            "expiryTimestamp",
+        ],
+    )
+    .or_else(|| {
+        token_obj.and_then(|t| {
+            first_i64(
+                t,
+                &[
+                    "expires_at",
+                    "expiresAt",
+                    "expiry_timestamp",
+                    "expiryTimestamp",
+                ],
+            )
+        })
+    });
+    let expires_at = normalize_expires_at_ms(raw_expires, &access_token);
+
+    let project_id = first_non_empty_str(obj, &["project_id", "projectId"])
+        .or_else(|| token_obj.and_then(|t| first_non_empty_str(t, &["project_id", "projectId"])))
+        .map(str::to_string);
+
+    Some(AntigravityTokens {
+        access_token,
+        refresh_token,
+        expires_at,
+        email: Some(email),
+        project_id,
+    })
+}
+
+fn extract_import_entries(value: &serde_json::Value) -> Vec<AntigravityTokens> {
+    if let Some(items) = value.as_array() {
+        return items.iter().filter_map(parse_import_entry).collect();
+    }
+    if let Some(obj) = value.as_object() {
+        for key in ["accounts", "items", "data", "entries"] {
+            if let Some(items) = obj.get(key).and_then(|v| v.as_array()) {
+                let parsed: Vec<AntigravityTokens> =
+                    items.iter().filter_map(parse_import_entry).collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        if let Some(single) = parse_import_entry(value) {
+            return vec![single];
+        }
+    }
+    Vec::new()
+}
+
+fn raw_text_might_contain_target(text: &str, target_email: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains(target_email)
+        && (lower.contains("refresh_token") || lower.contains("refreshtoken"))
+}
+
+pub(super) fn try_auto_import_account(target_email: &str) -> Option<AntigravityTokens> {
+    let normalized_target = normalize_email(target_email)?;
+    let sources = auto_import_sources();
+    let candidates = collect_candidate_json_files(&sources);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Ok(guard) = AUTO_IMPORT_MISS_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.email == normalized_target
+        && cached.fingerprint == candidates
+    {
+        return None;
+    }
+
+    for (path, _, _) in &candidates {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if !raw_text_might_contain_target(&text, &normalized_target) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let entries = extract_import_entries(&value);
+        let Some(matched) = entries
+            .iter()
+            .find(|entry| entry.email.as_deref() == Some(normalized_target.as_str()))
+            .cloned()
+        else {
+            continue;
+        };
+
+        let _ = save_account_tokens(&matched);
+        // Opportunistically import any sibling accounts from the same file without
+        // overwriting accounts already saved under ~/.jcode/antigravity-accounts/.
+        for sibling in &entries {
+            if let Some(email) = sibling.email.as_deref()
+                && email != normalized_target
+                && load_account_tokens(email).is_none()
+            {
+                let _ = save_account_tokens(sibling);
+            }
+        }
+        if let Ok(mut guard) = AUTO_IMPORT_MISS_CACHE.lock() {
+            *guard = None;
+        }
+        crate::logging::info(&format!(
+            "Auto-imported Antigravity account {} from {}",
+            normalized_target,
+            path.display()
+        ));
+        return Some(matched);
+    }
+
+    if let Ok(mut guard) = AUTO_IMPORT_MISS_CACHE.lock() {
+        *guard = Some(AutoImportMissCache {
+            email: normalized_target,
+            fingerprint: candidates,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,8 +601,8 @@ mod tests {
         let _guard = lock_test_env();
         let home = tempfile::tempdir().unwrap();
         let cockpit = tempfile::tempdir().unwrap();
-        let prev_home = std::env::var_os("JCODE_HOME");
-        let prev_cockpit = std::env::var_os(COCKPIT_DIR_ENV);
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_cockpit = jcode_env::var_os(COCKPIT_DIR_ENV);
         crate::env::set_var("JCODE_HOME", home.path());
         crate::env::set_var(COCKPIT_DIR_ENV, cockpit.path());
 
@@ -347,6 +653,167 @@ mod tests {
         match prev_cockpit {
             Some(v) => crate::env::set_var(COCKPIT_DIR_ENV, v),
             None => crate::env::remove_var(COCKPIT_DIR_ENV),
+        }
+    }
+
+    #[test]
+    fn load_tokens_auto_imports_missing_cockpit_account_from_imports_dir() {
+        let _guard = lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let cockpit = tempfile::tempdir().unwrap();
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_cockpit = jcode_env::var_os(COCKPIT_DIR_ENV);
+        let prev_imports = jcode_env::var_os(IMPORT_DIRS_ENV);
+        crate::env::set_var("JCODE_HOME", home.path());
+        crate::env::set_var(COCKPIT_DIR_ENV, cockpit.path());
+        crate::env::remove_var(IMPORT_DIRS_ENV);
+
+        // Save an existing default account so we confirm sibling import does not overwrite it.
+        save_tokens(&sample_tokens("alpha@example.com", "tok-existing")).unwrap();
+
+        let drop_dir = home.path().join("antigravity-imports");
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        std::fs::write(
+            drop_dir.join("batch.json"),
+            r#"[
+              {"email": "alpha@example.com", "refresh_token": "should-not-overwrite"},
+              {"email": "Cdudu.Con.Vn@gmail.com", "refresh_token": "1//refresh-cdudu"},
+              {"email": "extra@example.com", "refresh_token": "1//refresh-extra"}
+            ]"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            cockpit.path().join("current_account.json"),
+            r#"{"email":"cdudu.con.vn@gmail.com"}"#,
+        )
+        .unwrap();
+
+        let loaded = load_tokens().unwrap();
+        assert_eq!(loaded.email.as_deref(), Some("cdudu.con.vn@gmail.com"));
+        assert_eq!(loaded.refresh_token, "1//refresh-cdudu");
+        assert_eq!(loaded.access_token, "");
+        assert_eq!(loaded.expires_at, 0);
+        assert!(loaded.is_expired());
+
+        // Persisted under antigravity-accounts/, sibling imported, existing account untouched.
+        assert_eq!(
+            load_account_tokens("cdudu.con.vn@gmail.com")
+                .unwrap()
+                .refresh_token,
+            "1//refresh-cdudu"
+        );
+        assert_eq!(
+            load_account_tokens("extra@example.com")
+                .unwrap()
+                .refresh_token,
+            "1//refresh-extra"
+        );
+        assert_eq!(
+            load_account_tokens("alpha@example.com")
+                .unwrap()
+                .refresh_token,
+            "refresh-tok-existing"
+        );
+
+        match prev_home {
+            Some(v) => crate::env::set_var("JCODE_HOME", v),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        match prev_cockpit {
+            Some(v) => crate::env::set_var(COCKPIT_DIR_ENV, v),
+            None => crate::env::remove_var(COCKPIT_DIR_ENV),
+        }
+        match prev_imports {
+            Some(v) => crate::env::set_var(IMPORT_DIRS_ENV, v),
+            None => crate::env::remove_var(IMPORT_DIRS_ENV),
+        }
+    }
+
+    #[test]
+    fn auto_import_supports_nested_and_wrapped_json_formats() {
+        let wrapped: serde_json::Value = serde_json::from_str(
+            r#"{
+              "accounts": [
+                {
+                  "email": "Nested@Example.com",
+                  "token": {
+                    "access_token": "ya29.abc",
+                    "refresh_token": "1//nested",
+                    "expiry_timestamp": 1800000000,
+                    "project_id": "proj-1"
+                  }
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let entries = extract_import_entries(&wrapped);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].email.as_deref(), Some("nested@example.com"));
+        assert_eq!(entries[0].access_token, "ya29.abc");
+        assert_eq!(entries[0].refresh_token, "1//nested");
+        assert_eq!(entries[0].expires_at, 1_800_000_000_000);
+        assert_eq!(entries[0].project_id.as_deref(), Some("proj-1"));
+
+        let single: serde_json::Value = serde_json::from_str(
+            r#"{"accountEmail": "Single@Example.com", "refreshToken": "1//single"}"#,
+        )
+        .unwrap();
+        let entries = extract_import_entries(&single);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].email.as_deref(), Some("single@example.com"));
+        assert_eq!(entries[0].refresh_token, "1//single");
+        assert_eq!(entries[0].expires_at, 0);
+    }
+
+    #[test]
+    fn auto_import_miss_cache_invalidates_when_new_json_arrives() {
+        let _guard = lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let cockpit = tempfile::tempdir().unwrap();
+        let custom_dir = tempfile::tempdir().unwrap();
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_cockpit = jcode_env::var_os(COCKPIT_DIR_ENV);
+        let prev_imports = jcode_env::var_os(IMPORT_DIRS_ENV);
+        crate::env::set_var("JCODE_HOME", home.path());
+        crate::env::set_var(COCKPIT_DIR_ENV, cockpit.path());
+        crate::env::set_var(IMPORT_DIRS_ENV, custom_dir.path());
+
+        save_tokens(&sample_tokens("fallback@example.com", "tok-fallback")).unwrap();
+        std::fs::write(
+            cockpit.path().join("current_account.json"),
+            r#"{"email":"fresh@example.com"}"#,
+        )
+        .unwrap();
+
+        // First call: no matching file yet -> falls back and populates miss cache.
+        assert_eq!(
+            load_tokens().unwrap().email.as_deref(),
+            Some("fallback@example.com")
+        );
+
+        // Drop a new matching JSON file -> miss cache invalidates immediately.
+        std::fs::write(
+            custom_dir.path().join("fresh.json"),
+            r#"[{"email":"fresh@example.com","refresh_token":"1//fresh-tok"}]"#,
+        )
+        .unwrap();
+        let loaded = load_tokens().unwrap();
+        assert_eq!(loaded.email.as_deref(), Some("fresh@example.com"));
+        assert_eq!(loaded.refresh_token, "1//fresh-tok");
+
+        match prev_home {
+            Some(v) => crate::env::set_var("JCODE_HOME", v),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        match prev_cockpit {
+            Some(v) => crate::env::set_var(COCKPIT_DIR_ENV, v),
+            None => crate::env::remove_var(COCKPIT_DIR_ENV),
+        }
+        match prev_imports {
+            Some(v) => crate::env::set_var(IMPORT_DIRS_ENV, v),
+            None => crate::env::remove_var(IMPORT_DIRS_ENV),
         }
     }
 }
