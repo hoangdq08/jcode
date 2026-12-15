@@ -464,6 +464,14 @@ fn raw_text_might_contain_target(text: &str, target_email: &str) -> bool {
         && (lower.contains("refresh_token") || lower.contains("refreshtoken"))
 }
 
+fn auto_import_message(normalized_target: &str, path: &Path) -> String {
+    format!(
+        "Auto-imported Antigravity account {} from {}",
+        crate::auth::account_store::masked_account_name(Some(normalized_target)),
+        path.display()
+    )
+}
+
 pub(super) fn try_auto_import_account(target_email: &str) -> Option<AntigravityTokens> {
     let normalized_target = normalize_email(target_email)?;
     let sources = auto_import_sources();
@@ -513,11 +521,7 @@ pub(super) fn try_auto_import_account(target_email: &str) -> Option<AntigravityT
         if let Ok(mut guard) = AUTO_IMPORT_MISS_CACHE.lock() {
             *guard = None;
         }
-        crate::logging::info(&format!(
-            "Auto-imported Antigravity account {} from {}",
-            normalized_target,
-            path.display()
-        ));
+        crate::logging::info(&auto_import_message(&normalized_target, path));
         return Some(matched);
     }
 
@@ -544,6 +548,85 @@ mod tests {
             email: Some(email.to_string()),
             project_id: Some(format!("proj-{access}")),
         }
+    }
+
+    #[test]
+    fn auto_import_log_masks_the_target_email() {
+        let message = auto_import_message("alice@example.com", Path::new("export.json"));
+        assert!(message.contains("a***e@example.com"));
+        assert!(!message.contains("alice@example.com"));
+        assert!(message.contains("export.json"));
+    }
+
+    #[test]
+    fn project_lookup_preserves_default_and_scopes_catalog_to_fetch_account() {
+        use crate::provider::antigravity::{fetch_catalog_snapshot, load_persisted_catalog};
+        use jcode_env::EnvVarGuard;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _lock = lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("JCODE_HOME", home.path());
+        let _dir = EnvVarGuard::set(COCKPIT_DIR_ENV, home.path());
+        let _sync = EnvVarGuard::set(COCKPIT_SYNC_ENV, "1");
+        let current = home.path().join("current_account.json");
+        let mut alpha = sample_tokens("Alpha@Example.com", "a");
+        alpha.project_id = None;
+        save_account_tokens(&alpha).unwrap();
+        save_tokens(&sample_tokens("beta@example.com", "b")).unwrap();
+        let default = crate::auth::antigravity::tokens_path().unwrap();
+        let before = std::fs::read(&default).unwrap();
+        std::fs::write(&current, r#"{"email":"alpha@example.com"}"#).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let _endpoint = EnvVarGuard::set("JCODE_ANTIGRAVITY_ENDPOINT", endpoint);
+            let serve = async {
+                for body in [
+                    r#"{"cloudaicompanionProject":"resolved-a"}"#,
+                    r#"{"models":{"future-model-2099":{"quotaInfo":{"remainingFraction":0.73}}}}"#,
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+                    std::fs::write(&current, r#"{"email":"beta@example.com"}"#).unwrap();
+                    let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let client = reqwest::Client::new();
+            let (snapshot, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(fetch_catalog_snapshot(&client), serve)
+            })
+            .await
+            .unwrap();
+            let snapshot = snapshot.unwrap();
+            assert_eq!(std::fs::read(default).unwrap(), before);
+            let saved = load_account_tokens("alpha@example.com").unwrap();
+            assert_eq!(saved.project_id.as_deref(), Some("resolved-a"));
+            assert!(load_persisted_catalog().is_none());
+            std::fs::write(&current, r#"{"email":" ALPHA@example.com "}"#).unwrap();
+            let cached = load_persisted_catalog().unwrap();
+            assert_eq!(cached.models, snapshot.models);
+            assert!(
+                cached
+                    .models
+                    .iter()
+                    .any(|model| model.id == "future-model-2099")
+            );
+            let legacy = crate::storage::app_config_dir()
+                .unwrap()
+                .join("antigravity_models_cache.json");
+            crate::storage::write_json(&legacy, &cached).unwrap();
+            let mut anonymous = saved;
+            anonymous.email = None;
+            assert!(crate::provider::antigravity::load_catalog_for_account(&anonymous).is_none());
+        });
+        assert!(load_persisted_catalog().is_none(), "endpoint changed");
     }
 
     #[test]

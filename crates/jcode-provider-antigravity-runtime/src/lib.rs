@@ -72,10 +72,6 @@ impl AntigravityProvider {
         jcode_base::provider::antigravity::load_persisted_catalog()
     }
 
-    fn persist_catalog(snapshot: &CatalogSnapshot) {
-        jcode_base::provider::antigravity::persist_catalog(snapshot);
-    }
-
     fn seed_cached_catalog(&self) {
         if let Some(catalog) = Self::load_persisted_catalog() {
             if catalog_is_stale(&catalog.fetched_at_rfc3339) {
@@ -215,7 +211,6 @@ impl AntigravityProvider {
         if snapshot.models.is_empty() {
             anyhow::bail!("Antigravity model catalog returned no models");
         }
-        Self::persist_catalog(&snapshot);
         if let Some(default_model_id) = snapshot.default_model_id.clone() {
             *self
                 .backend_default_model
@@ -246,7 +241,6 @@ impl AntigravityProvider {
         if snapshot.models.is_empty() {
             anyhow::bail!("Antigravity model catalog returned no models");
         }
-        Self::persist_catalog(&snapshot);
         Ok(snapshot)
     }
 
@@ -408,7 +402,7 @@ impl AntigravityProvider {
             None => {
                 let project_id = antigravity_auth::fetch_project_id(&tokens.access_token).await?;
                 tokens.project_id = Some(project_id.clone());
-                if let Err(error) = antigravity_auth::save_tokens(&tokens) {
+                if let Err(error) = antigravity_auth::save_refreshed_tokens(&tokens) {
                     jcode_base::logging::warn(&format!(
                         "Cannot persist discovered Antigravity project: {error}"
                     ));
@@ -1179,7 +1173,6 @@ impl Provider for AntigravityProvider {
                             .map(|id| format!(" (default: {id})"))
                             .unwrap_or_default()
                     ));
-                    Self::persist_catalog(&snapshot);
                     if let Some(default_model_id) = snapshot.default_model_id.clone() {
                         *self
                             .backend_default_model

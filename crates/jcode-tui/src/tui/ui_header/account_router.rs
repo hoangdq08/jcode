@@ -551,6 +551,47 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_expired_hides_cached_quota_and_fits_one_row() {
+        let inventory = Inventory {
+            pool: AccountPool {
+                members: vec!["antigravity".into()],
+                ..Default::default()
+            },
+            antigravity: Some(AntigravityQuota {
+                email: Some("界界界@example.com".into()),
+                pools: vec![("Gemini".into(), 200, None)],
+            }),
+            ..Default::default()
+        };
+        let rows = |antigravity| {
+            inventory_lines(
+                &AuthStatus {
+                    antigravity,
+                    ..Default::default()
+                },
+                Default::default(),
+                &inventory,
+                "antigravity",
+                None,
+            )
+        };
+        assert!(text(rows(AuthState::Available)).contains("Gemini"));
+        let expired = rows(AuthState::Expired);
+        let rendered = text(expired.clone());
+        assert!(rendered.contains("login expired, /login antigravity"));
+        assert!(
+            !rendered.contains("Gemini")
+                && !rendered.contains('%')
+                && !rendered.contains("quota unknown")
+        );
+        for width in [10, 39, 80] {
+            let fitted = super::super::fit_header_lines(expired.clone(), width);
+            assert_eq!(fitted.len(), 1);
+            assert!(fitted[0].width() < usize::from(width));
+        }
+    }
+
+    #[test]
     fn antigravity_quota_groups_models_into_shared_pools() {
         let model = |id: &str, remaining: Option<u16>, reset: &str| {
             crate::provider::antigravity::CatalogModel {

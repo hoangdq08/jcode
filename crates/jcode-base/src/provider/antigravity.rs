@@ -28,7 +28,22 @@ pub use jcode_provider_antigravity::{
 /// Path of the persisted warm-catalog cache shared by the runtime crate and
 /// base's `/usage` report.
 pub fn persisted_catalog_path() -> Result<std::path::PathBuf> {
-    Ok(crate::storage::app_config_dir()?.join("antigravity_models_cache.json"))
+    catalog_path_for(
+        antigravity_auth::load_tokens()
+            .ok()
+            .and_then(|t| t.normalized_email()),
+    )
+}
+
+fn catalog_path_for(email: Option<String>) -> Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    // Never reuse the legacy unscoped file, even for an anonymous login.
+    // Hash the address because the path may appear in diagnostics.
+    let key = email.map_or_else(
+        || "anonymous".into(),
+        |email| format!("{:x}", Sha256::digest(email)),
+    );
+    Ok(crate::storage::app_config_dir()?.join(format!("antigravity_models_cache_{key}.json")))
 }
 
 /// Load the persisted warm catalog, if present, non-empty, and fetched from
@@ -38,7 +53,17 @@ pub fn persisted_catalog_path() -> Result<std::path::PathBuf> {
 /// set of models an endpoint serves is endpoint-specific, so reusing it could
 /// offer a model id the current endpoint cannot actually serve.
 pub fn load_persisted_catalog() -> Option<PersistedCatalog> {
-    let path = persisted_catalog_path().ok()?;
+    read_catalog(persisted_catalog_path().ok()?)
+}
+
+/// Read quotas for the same credential the header is about to display.
+pub fn load_catalog_for_account(
+    tokens: &antigravity_auth::AntigravityTokens,
+) -> Option<PersistedCatalog> {
+    read_catalog(catalog_path_for(tokens.normalized_email()).ok()?)
+}
+
+fn read_catalog(path: std::path::PathBuf) -> Option<PersistedCatalog> {
     crate::storage::read_json(&path)
         .ok()
         .filter(|catalog: &PersistedCatalog| {
@@ -74,10 +99,14 @@ impl<'a> FetchAvailableModelsRequest<'a> {
 
 /// Persist the warm catalog so later processes skip the cold fetch.
 pub fn persist_catalog(snapshot: &CatalogSnapshot) {
+    persist_catalog_at(snapshot, persisted_catalog_path());
+}
+
+fn persist_catalog_at(snapshot: &CatalogSnapshot, path: Result<std::path::PathBuf>) {
     if snapshot.models.is_empty() {
         return;
     }
-    let Ok(path) = persisted_catalog_path() else {
+    let Ok(path) = path else {
         return;
     };
     let payload = PersistedCatalogRef {
@@ -147,8 +176,30 @@ async fn fetch_available_models_with_project(
 /// Shared by the runtime crate's prefetch/doctor paths and base's `/usage`
 /// report (per-model `remaining_fraction` quota + reset times).
 pub async fn fetch_catalog_snapshot(client: &reqwest::Client) -> Result<CatalogSnapshot> {
-    let mut tokens = antigravity_auth::load_or_refresh_tokens().await?;
+    fetch_catalog_for_account(client, antigravity_auth::load_tokens()?).await
+}
 
+pub(crate) async fn fetch_catalog_for_account(
+    client: &reqwest::Client,
+    tokens: antigravity_auth::AntigravityTokens,
+) -> Result<CatalogSnapshot> {
+    // Cockpit can switch accounts while a request is in flight.
+    let account = tokens.normalized_email();
+    let tokens = antigravity_auth::refresh_if_expired(tokens).await?;
+    let refreshed = tokens.normalized_email();
+    if account.is_some() && refreshed != account {
+        anyhow::bail!("Antigravity account changed during refresh");
+    }
+    let path = catalog_path_for(refreshed);
+    let snapshot = fetch_with_tokens(client, tokens).await?;
+    persist_catalog_at(&snapshot, path);
+    Ok(snapshot)
+}
+
+async fn fetch_with_tokens(
+    client: &reqwest::Client,
+    mut tokens: antigravity_auth::AntigravityTokens,
+) -> Result<CatalogSnapshot> {
     if let Some(project_id) = tokens
         .project_id
         .as_deref()
@@ -164,7 +215,7 @@ pub async fn fetch_catalog_snapshot(client: &reqwest::Client) -> Result<CatalogS
 
     if let Ok(project_id) = antigravity_auth::fetch_project_id(&tokens.access_token).await {
         tokens.project_id = Some(project_id.clone());
-        let _ = antigravity_auth::save_tokens(&tokens);
+        let _ = antigravity_auth::save_refreshed_tokens(&tokens);
         if let Ok(snapshot) =
             fetch_available_models_with_project(client, &tokens.access_token, Some(&project_id))
                 .await

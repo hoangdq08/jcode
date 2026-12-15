@@ -161,6 +161,10 @@ pub struct AntigravityTokens {
 }
 
 impl AntigravityTokens {
+    pub(crate) fn normalized_email(&self) -> Option<String> {
+        self.email.as_deref().and_then(cockpit::normalize_email)
+    }
+
     pub fn is_expired(&self) -> bool {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.expires_at <= now_ms + 60_000
@@ -245,7 +249,7 @@ pub fn save_tokens(tokens: &AntigravityTokens) -> Result<()> {
     Ok(())
 }
 
-fn save_refreshed_tokens(tokens: &AntigravityTokens) -> Result<()> {
+pub fn save_refreshed_tokens(tokens: &AntigravityTokens) -> Result<()> {
     cockpit::save_account_tokens(tokens)?;
     let path = tokens_path()?;
     if cockpit::should_update_default_on_refresh(&path, tokens.email.as_deref()) {
@@ -259,7 +263,10 @@ pub fn has_cached_auth() -> bool {
 }
 
 pub async fn load_or_refresh_tokens() -> Result<AntigravityTokens> {
-    let tokens = load_tokens()?;
+    refresh_if_expired(load_tokens()?).await
+}
+
+pub(crate) async fn refresh_if_expired(tokens: AntigravityTokens) -> Result<AntigravityTokens> {
     if tokens.is_expired() {
         refresh_tokens(&tokens).await
     } else {

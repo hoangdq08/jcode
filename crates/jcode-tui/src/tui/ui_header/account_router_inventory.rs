@@ -213,7 +213,7 @@ pub(super) fn inventory_lines(
         let key = "antigravity";
         let is_current = current_provider.is_some()
             && current_provider == jcode_provider_core::parse_provider_hint(key);
-        let quota = match inventory.antigravity.as_ref() {
+        let mut quota = match inventory.antigravity.as_ref() {
             Some(quota) => quota.clone(),
             None => AntigravityQuota::default(),
         };
@@ -226,7 +226,15 @@ pub(super) fn inventory_lines(
             ),
             is_current,
         );
-        if quota.pools.is_empty() {
+        if auth.antigravity == AuthState::Expired {
+            quota.pools.clear();
+            row.spans
+                .push(Span::styled(" · ", Style::default().fg(dim_color())));
+            row.spans.push(Span::styled(
+                "login expired, /login antigravity",
+                Style::default().fg(auth_dot_color(AuthState::Expired)),
+            ));
+        } else if quota.pools.is_empty() {
             row.spans
                 .push(Span::styled(" · ", Style::default().fg(dim_color())));
             row.spans.push(Span::styled(
@@ -517,22 +525,13 @@ pub(super) fn load_inventory() -> Inventory {
 /// meters them by. Models that share a remaining fraction and reset time draw
 /// from one pool, so a row shows a handful of limits instead of every model.
 fn load_antigravity_quota() -> Option<AntigravityQuota> {
-    if !crate::auth::antigravity::has_cached_auth() {
-        return None;
-    }
-    let email = match crate::auth::antigravity::load_tokens() {
-        Ok(tokens) => tokens.email,
-        Err(error) => {
-            crate::logging::debug(&format!("Header Antigravity tokens unavailable: {error}"));
-            None
-        }
-    };
-    let models = match crate::provider::antigravity::load_persisted_catalog() {
+    let tokens = crate::auth::antigravity::load_tokens().ok()?;
+    let models = match crate::provider::antigravity::load_catalog_for_account(&tokens) {
         Some(catalog) => catalog.models,
         None => Vec::new(),
     };
     Some(AntigravityQuota {
-        email,
+        email: tokens.email,
         pools: antigravity_quota_pools(&models),
     })
 }

@@ -497,39 +497,34 @@ pub(super) fn openrouter_api_key() -> Option<String> {
 /// Antigravity per-model quota report. The backend's `fetchAvailableModels`
 /// response carries `quotaInfo.remainingFraction` + `resetTime` per model,
 /// which is the only usage signal Antigravity exposes.
-pub(super) async fn fetch_antigravity_usage_report() -> Option<ProviderUsage> {
-    if !auth::antigravity::has_cached_auth() {
-        return None;
-    }
-
+pub(super) async fn fetch_antigravity_usage_report(
+    tokens: auth::antigravity::AntigravityTokens,
+) -> Option<ProviderUsage> {
     let client = crate::provider::shared_http_client();
-    let snapshot = match crate::provider::antigravity::fetch_catalog_snapshot(&client).await {
-        Ok(snapshot) if !snapshot.models.is_empty() => {
-            crate::provider::antigravity::persist_catalog(&snapshot);
-            snapshot
-        }
-        Ok(_) => {
-            return Some(ProviderUsage {
-                provider_name: "Antigravity".to_string(),
-                error: Some("Antigravity model catalog returned no models".to_string()),
-                ..Default::default()
-            });
-        }
-        Err(e) => {
-            return Some(ProviderUsage {
-                provider_name: "Antigravity".to_string(),
-                error: Some(format!("Failed to fetch model quotas: {}", e)),
-                ..Default::default()
-            });
-        }
-    };
+    let email = tokens.email.clone();
+    let snapshot =
+        match crate::provider::antigravity::fetch_catalog_for_account(&client, tokens).await {
+            Ok(snapshot) if !snapshot.models.is_empty() => snapshot,
+            Ok(_) => {
+                return Some(ProviderUsage {
+                    provider_name: "Antigravity".to_string(),
+                    error: Some("Antigravity model catalog returned no models".to_string()),
+                    ..Default::default()
+                });
+            }
+            Err(e) => {
+                return Some(ProviderUsage {
+                    provider_name: "Antigravity".to_string(),
+                    error: Some(format!("Failed to fetch model quotas: {}", e)),
+                    ..Default::default()
+                });
+            }
+        };
 
     let mut limits = Vec::new();
     let mut extra_info = Vec::new();
 
-    if let Ok(tokens) = auth::antigravity::load_tokens()
-        && let Some(email) = tokens.email.as_deref()
-    {
+    if let Some(email) = email.as_deref() {
         extra_info.push((
             "Account".to_string(),
             auth::account_store::masked_account_name(Some(email)),

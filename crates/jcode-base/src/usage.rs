@@ -105,7 +105,7 @@ const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(900);
 const PROVIDER_USAGE_CACHE_TTL: Duration = Duration::from_secs(120);
 
 /// Cached provider usage reports (used by /usage command).
-/// Keyed by provider display name.
+/// Keyed by report source, including the resolved Antigravity login.
 static PROVIDER_USAGE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<HashMap<String, (Instant, ProviderUsage)>>,
 > = std::sync::OnceLock::new();
@@ -286,6 +286,28 @@ pub async fn fetch_all_provider_usage() -> Vec<ProviderUsage> {
     fetch_all_provider_usage_progressive(|_| {}).await
 }
 
+fn cached_provider_reports(
+    map: &HashMap<String, (Instant, ProviderUsage)>,
+    now: Instant,
+    antigravity_key: Option<&str>,
+) -> (Vec<ProviderUsage>, bool) {
+    // Filtering the initial progress update alone isn't enough: fresh reports
+    // from other providers must not suppress fetching the new account.
+    let mut fresh = !map.is_empty() && antigravity_key.is_none_or(|key| map.contains_key(key));
+    let mut reports = Vec::with_capacity(map.len());
+    for (key, (at, report)) in map {
+        if report.provider_name == "Antigravity"
+            && Some(key.as_str()) != antigravity_key.or(Some("Antigravity"))
+        {
+            fresh = false;
+            continue;
+        }
+        fresh &= provider_usage_cache_is_fresh(now, *at, report);
+        reports.push(report.clone());
+    }
+    (reports, fresh)
+}
+
 /// Fetch usage from all connected providers and report incremental progress as
 /// each provider/account finishes. Cached data is emitted immediately when
 /// available so the UI can show useful stale/fresh context while live refreshes
@@ -297,22 +319,19 @@ where
     let cache = PROVIDER_USAGE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let openai_generation = openai_usage_generation();
 
-    let now = Instant::now();
-    let mut cached_results = if let Ok(map) = cache.lock() {
-        map.values().map(|(_, r)| r.clone()).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let antigravity = auth::antigravity::load_tokens().ok();
+    let antigravity_key = antigravity.as_ref().map(|tokens| {
+        format!(
+            "Antigravity:{}",
+            tokens.normalized_email().unwrap_or_default()
+        )
+    });
+    let (mut cached_results, all_fresh) = cache
+        .lock()
+        .map(|map| cached_provider_reports(&map, Instant::now(), antigravity_key.as_deref()))
+        .unwrap_or_default();
     local_activity::refresh_cached_oauth_activity(&mut cached_results);
     sort_reports_most_recent_first(&mut cached_results);
-    let all_fresh = if let Ok(map) = cache.lock() {
-        !map.is_empty()
-            && map
-                .values()
-                .all(|(fetched_at, report)| provider_usage_cache_is_fresh(now, *fetched_at, report))
-    } else {
-        false
-    };
 
     if all_fresh {
         on_update(ProviderUsageProgress {
@@ -337,7 +356,7 @@ where
     }
 
     let mut tasks = tokio::task::JoinSet::<Option<ProviderUsage>>::new();
-    let total = enqueue_provider_usage_tasks(&mut tasks);
+    let total = enqueue_provider_usage_tasks(&mut tasks, antigravity);
 
     if total == 0 {
         sync_cached_usage_from_reports(&results, openai_generation).await;
@@ -378,7 +397,11 @@ where
         map.clear();
         let now = Instant::now();
         for r in &results {
-            map.insert(report_key(r).to_owned(), (now, r.clone()));
+            let key = match antigravity_key.as_deref() {
+                Some(key) if r.provider_name == "Antigravity" => key,
+                _ => report_key(r),
+            };
+            map.insert(key.to_owned(), (now, r.clone()));
         }
     }
 
@@ -453,7 +476,10 @@ fn attach_activity(report: &mut ProviderUsage, source_key: &str) {
     }
 }
 
-fn enqueue_provider_usage_tasks(tasks: &mut tokio::task::JoinSet<Option<ProviderUsage>>) -> usize {
+fn enqueue_provider_usage_tasks(
+    tasks: &mut tokio::task::JoinSet<Option<ProviderUsage>>,
+    antigravity: Option<auth::antigravity::AntigravityTokens>,
+) -> usize {
     let mut total = 0usize;
 
     total += enqueue_anthropic_usage_tasks(tasks);
@@ -480,12 +506,14 @@ fn enqueue_provider_usage_tasks(tasks: &mut tokio::task::JoinSet<Option<Provider
         total += 1;
     }
 
-    if auth::antigravity::has_cached_auth() {
-        tasks.spawn(async {
-            fetch_antigravity_usage_report().await.map(|mut report| {
-                attach_activity(&mut report, "antigravity");
-                report
-            })
+    if let Some(tokens) = antigravity {
+        tasks.spawn(async move {
+            fetch_antigravity_usage_report(tokens)
+                .await
+                .map(|mut report| {
+                    attach_activity(&mut report, "antigravity");
+                    report
+                })
         });
         total += 1;
     }

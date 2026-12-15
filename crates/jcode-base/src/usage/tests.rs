@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn antigravity_account_switch_skips_stale_progress_and_forces_refetch() {
+    let now = Instant::now();
+    let mut map = HashMap::new();
+    for (name, key) in [
+        ("Antigravity", "Antigravity:alpha@example.com"),
+        ("Other", "Other"),
+    ] {
+        map.insert(
+            key.to_owned(),
+            (
+                now,
+                ProviderUsage {
+                    provider_name: name.into(),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    let (same, fresh) = cached_provider_reports(&map, now, Some("Antigravity:alpha@example.com"));
+    assert!(fresh);
+    assert_eq!(same.len(), 2);
+    for key in [Some("Antigravity:beta@example.com"), None] {
+        let (other, fresh) = cached_provider_reports(&map, now, key);
+        assert!(!fresh);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].provider_name, "Other");
+    }
+    map.remove("Antigravity:alpha@example.com");
+    assert!(!cached_provider_reports(&map, now, Some("Antigravity:beta@example.com")).1);
+}
+
+#[test]
+fn logged_out_antigravity_activity_sweeper_keeps_usage_cache_fresh() {
+    let now = Instant::now();
+    let mut map = HashMap::new();
+    for (name, key) in [("Antigravity", "Antigravity"), ("Other", "Other")] {
+        map.insert(
+            key.to_owned(),
+            (
+                now,
+                ProviderUsage {
+                    provider_name: name.into(),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    let (logged_out, fresh) = cached_provider_reports(&map, now, None);
+    assert!(fresh);
+    assert_eq!(logged_out.len(), 2);
+
+    let (logged_in, fresh) =
+        cached_provider_reports(&map, now, Some("Antigravity:alpha@example.com"));
+    assert!(!fresh);
+    assert_eq!(logged_in.len(), 1);
+    assert_eq!(logged_in[0].provider_name, "Other");
+}
+
+#[test]
 fn test_get_sync_without_runtime_does_not_panic() {
     let result = std::panic::catch_unwind(get_sync);
     assert!(
