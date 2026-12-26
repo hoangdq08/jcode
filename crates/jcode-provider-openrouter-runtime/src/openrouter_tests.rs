@@ -1273,6 +1273,7 @@ pub(super) fn make_provider() -> OpenRouterProvider {
         static_image_input_support: HashMap::new(),
         send_openrouter_headers: true,
         conversation_id: new_conversation_id(),
+        session_id: StdRwLock::new(None),
         models_cache: Arc::new(RwLock::new(ModelsCache::default())),
         model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
         endpoint_refresh: Arc::new(Mutex::new(EndpointRefreshTracker::default())),
@@ -1310,6 +1311,7 @@ fn make_custom_compatible_provider() -> OpenRouterProvider {
         static_image_input_support: HashMap::new(),
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_id: StdRwLock::new(None),
         models_cache: Arc::new(RwLock::new(ModelsCache::default())),
         model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
         endpoint_refresh: Arc::new(Mutex::new(EndpointRefreshTracker::default())),
@@ -3069,6 +3071,7 @@ fn midstream_transport_fault_emits_retry_rollback_before_replay() {
             tx,
             Arc::new(Mutex::new(None)),
             "test-model".to_string(),
+            false,
             false,
             None,
         )

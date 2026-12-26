@@ -349,6 +349,7 @@ fn captured_request_for_host(host: &str, conversation_id: &str) -> String {
             Arc::new(Mutex::new(None)),
             "m".to_string(),
             false,
+            false,
             None,
         )
         .await;
@@ -1049,5 +1050,362 @@ async fn named_profile_api_responses_posts_to_responses_with_headers_and_store_f
         assert_eq!(body["store"], false, "{body}");
         assert_eq!(body.get("input").is_some(), api.is_some(), "{body}");
         assert_eq!(body.get("messages").is_some(), api.is_none(), "{body}");
+    }
+}
+
+fn spawn_scripted_responses_server(
+    responses: Vec<String>,
+) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_length
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{addr}/v1"), rx)
+}
+
+fn ok_responses_http() -> String {
+    let body = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn spawn_multi_response_chat_server(
+    expected_requests: usize,
+) -> (String, std::sync::mpsc::Receiver<String>) {
+    spawn_scripted_responses_server(
+        (0..expected_requests)
+            .map(|_| ok_responses_http())
+            .collect(),
+    )
+}
+
+fn header_values_ci(raw_http: &str, name: &str) -> Vec<String> {
+    raw_http
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+    let (base_url, captured) = spawn_multi_response_chat_server(4);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-session", &profile)
+        .expect("profile should initialize");
+
+    // 1. Before set_session_id, falls back to stable per-instance UUID.
+    let fallback_id = provider.responses_session_id();
+    assert!(uuid::Uuid::parse_str(&fallback_id).is_ok(), "{fallback_id}");
+    let mut stream = provider
+        .complete(&[Message::user("first")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body1: serde_json::Value =
+        serde_json::from_str(raw1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body1["prompt_cache_key"], fallback_id);
+    assert_eq!(
+        header_values_ci(&raw1, "session-id"),
+        vec![fallback_id.clone()]
+    );
+
+    // 2. set_session_id updates both prompt_cache_key and session-id header;
+    // empty/whitespace calls are ignored.
+    provider.set_session_id("  session_xingchi_123  ");
+    provider.set_session_id("   ");
+    let mut stream = provider
+        .complete(&[Message::user("second")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body2: serde_json::Value =
+        serde_json::from_str(raw2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body2["prompt_cache_key"], "session_xingchi_123");
+    assert_eq!(
+        header_values_ci(&raw2, "session-id"),
+        vec!["session_xingchi_123".to_string()]
+    );
+
+    // 3. fork() starts with its own isolated identity and mutating the fork
+    // never alters the parent.
+    let fork = provider.fork();
+    let mut stream = fork
+        .complete(&[Message::user("fork-default")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw3 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body3: serde_json::Value =
+        serde_json::from_str(raw3.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let fork_default = body3["prompt_cache_key"].as_str().unwrap().to_string();
+    assert_ne!(fork_default, "session_xingchi_123");
+    assert_ne!(fork_default, fallback_id);
+    assert_eq!(header_values_ci(&raw3, "session-id"), vec![fork_default]);
+
+    fork.set_session_id("session_child_456");
+    assert_eq!(provider.responses_session_id(), "session_xingchi_123");
+    let mut stream = fork
+        .complete(&[Message::user("fork-bound")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw4 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body4: serde_json::Value =
+        serde_json::from_str(raw4.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body4["prompt_cache_key"], "session_child_456");
+    assert_eq!(
+        header_values_ci(&raw4, "session-id"),
+        vec!["session_child_456".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn named_profile_api_responses_respects_overrides_and_invalid_header_values() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+
+    // 1. extra_body prompt_cache_key override stays synced with session-id header.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let mut profile = named_profile_with_api(base_url, Some("responses"));
+    profile.extra_body = Some(serde_json::json!({
+        "store": false,
+        "prompt_cache_key": "custom-extra-key"
+    }));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-override", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_ignored_by_extra");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["prompt_cache_key"], "custom-extra-key");
+    assert_eq!(
+        header_values_ci(&raw, "session-id"),
+        vec!["custom-extra-key".to_string()]
+    );
+
+    // 2. Explicit profile Session-Id header is preserved without duplication.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let mut profile = named_profile_with_api(base_url, Some("responses"));
+    profile
+        .headers
+        .insert("Session-Id".into(), "pinned-header-id".into());
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-pinned", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_body_id");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["prompt_cache_key"], "session_body_id");
+    assert_eq!(
+        header_values_ci(&raw, "session-id"),
+        vec!["pinned-header-id".to_string()]
+    );
+
+    // 3. Invalid HTTP header bytes in session_id skip session-id header safely.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-invalid-hdr", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("bad\r\nvalue");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&raw, "session-id").is_empty(), "{raw}");
+
+    // 4. Null or non-string extra_body prompt_cache_key omits session-id header.
+    for override_value in [serde_json::Value::Null, serde_json::json!(123)] {
+        let (base_url, captured) = spawn_multi_response_chat_server(1);
+        let mut profile = named_profile_with_api(base_url, Some("responses"));
+        profile.extra_body = Some(serde_json::json!({
+            "store": false,
+            "prompt_cache_key": override_value,
+        }));
+        let provider = OpenRouterProvider::new_named_openai_compatible("resp-non-str", &profile)
+            .expect("profile should initialize");
+        provider.set_session_id("session_should_not_leak");
+        let mut stream = provider
+            .complete(&[Message::user("hello")], &[], "test", None)
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            let _ = event;
+        }
+        let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(header_values_ci(&raw, "session-id").is_empty(), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn chat_completions_and_non_profile_responses_omit_session_id_header() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+
+    // 1. Chat Completions profile omits both prompt_cache_key and session-id.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let profile = named_profile_with_api(base_url, None);
+    let provider = OpenRouterProvider::new_named_openai_compatible("chat-only", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_chat_1");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(body.get("prompt_cache_key").is_none(), "{body}");
+    assert!(header_values_ci(&raw, "session-id").is_empty(), "{raw}");
+
+    // 2. Non-profile Responses routes (e.g., OpenCode Go / Muse) do not leak
+    // `session-id` even if `prompt_cache_key` appears in request body.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    super::openrouter_sse_stream::run_stream_with_retries(
+        Client::new(),
+        base_url,
+        ProviderAuth::None {
+            label: "test".to_string(),
+        },
+        false,
+        new_conversation_id(),
+        serde_json::json!({
+            "model": "gpt-6-luna",
+            "input": [],
+            "stream": true,
+            "prompt_cache_key": "extra-body-key"
+        }),
+        false,
+        tx,
+        Arc::new(Mutex::new(None)),
+        "gpt-6-luna".to_string(),
+        true,
+        false,
+        None,
+    )
+    .await;
+    while rx.recv().await.is_some() {}
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&raw, "session-id").is_empty(), "{raw}");
+}
+
+#[tokio::test]
+async fn named_profile_api_responses_preserves_session_affinity_across_retries() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+    let retryable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string();
+    let (base_url, captured) =
+        spawn_scripted_responses_server(vec![retryable, ok_responses_http()]);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-retry", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_retry_stable");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let attempt1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    for raw in [attempt1, attempt2] {
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["prompt_cache_key"], "session_retry_stable");
+        assert_eq!(
+            header_values_ci(&raw, "session-id"),
+            vec!["session_retry_stable".to_string()]
+        );
     }
 }

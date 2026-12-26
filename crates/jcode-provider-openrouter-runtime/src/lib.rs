@@ -49,7 +49,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::{RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -496,6 +496,18 @@ impl ProviderAuth {
         }
     }
 
+    fn has_header(&self, name: &str) -> bool {
+        match self {
+            Self::WithHeaders { auth, headers } => {
+                headers.contains_key(name) || auth.has_header(name)
+            }
+            Self::HeaderValue { header_name, .. } => {
+                header_name.as_str().eq_ignore_ascii_case(name)
+            }
+            _ => false,
+        }
+    }
+
     fn label(&self) -> &str {
         match self {
             Self::WithHeaders { auth, .. } => auth.label(),
@@ -828,6 +840,10 @@ pub struct OpenRouterProvider {
     /// OpenCode (Zen / Go) endpoints, which require it for routing (issue #1167).
     /// Each provider instance (and each `fork()`) gets a fresh UUID.
     conversation_id: String,
+    /// Bound Jcode session ID for named `api = "responses"` profiles, sent as
+    /// `prompt_cache_key` and the `session-id` header (falling back to
+    /// `conversation_id` until `set_session_id` is called).
+    session_id: StdRwLock<Option<String>>,
     models_cache: Arc<RwLock<ModelsCache>>,
     model_catalog_refresh: Arc<Mutex<ModelCatalogRefreshState>>,
     /// Provider routing preferences
@@ -841,6 +857,14 @@ pub struct OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
+    pub(crate) fn responses_session_id(&self) -> String {
+        self.session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.conversation_id.clone())
+    }
+
     /// Apply a real (already resolved) effort without changing the stored swarm mode.
     fn apply_resolved_reasoning_effort(
         &self,
@@ -1418,6 +1442,7 @@ impl OpenRouterProvider {
             static_image_input_support,
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
+            session_id: StdRwLock::new(None),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1676,6 +1701,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers,
             conversation_id: new_conversation_id(),
+            session_id: StdRwLock::new(None),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(provider_routing)),
@@ -1735,6 +1761,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
+            session_id: StdRwLock::new(None),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1802,6 +1829,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers: true,
             conversation_id: new_conversation_id(),
+            session_id: StdRwLock::new(None),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(Self::parse_provider_routing())),
@@ -2011,6 +2039,7 @@ impl OpenRouterProvider {
                 static_image_input_support: HashMap::new(),
                 send_openrouter_headers: true,
                 conversation_id: new_conversation_id(),
+                session_id: StdRwLock::new(None),
                 models_cache: Arc::new(RwLock::new(ModelsCache::default())),
                 model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
                 provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),

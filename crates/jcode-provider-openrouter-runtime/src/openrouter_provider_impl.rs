@@ -19,6 +19,20 @@ fn canonical_input_parts(request: &Value) -> (&[Value], Option<&Value>, Option<&
 
 #[async_trait]
 impl Provider for OpenRouterProvider {
+    fn set_session_id(&self, session_id: &str) {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut current = self
+            .session_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_deref() != Some(trimmed) {
+            *current = Some(trimmed.to_owned());
+        }
+    }
+
     fn runtime_display_name(&self) -> String {
         OpenRouterProvider::runtime_display_name(self)
     }
@@ -269,6 +283,9 @@ impl Provider for OpenRouterProvider {
                 self.max_tokens,
                 jcode_provider_openrouter::request::sanitize_tool_parameters_schema,
             );
+            if self.profile_api_responses {
+                request["prompt_cache_key"] = Value::String(self.responses_session_id());
+            }
             if let Some(extra) = self.extra_body.as_ref()
                 && let Some(request_obj) = request.as_object_mut()
             {
@@ -320,6 +337,7 @@ impl Provider for OpenRouterProvider {
         let conversation_id = self.conversation_id.clone();
         let request_for_retries = request;
         let model_for_stream = model.clone();
+        let profile_api_responses = self.profile_api_responses;
         let provider_pin = Arc::clone(&self.provider_pin);
 
         tokio::spawn(async move {
@@ -344,6 +362,7 @@ impl Provider for OpenRouterProvider {
                 provider_pin,
                 model_for_stream,
                 responses_api,
+                profile_api_responses,
                 destination,
             )
             .await;
@@ -891,6 +910,7 @@ impl Provider for OpenRouterProvider {
             // A fork is a new conversation (new session or subagent), so it
             // gets its own stable id.
             conversation_id: new_conversation_id(),
+            session_id: StdRwLock::new(None),
             models_cache: Arc::clone(&self.models_cache),
             model_catalog_refresh: Arc::clone(&self.model_catalog_refresh),
             provider_routing: Arc::new(RwLock::new(
@@ -994,6 +1014,7 @@ impl OpenRouterProvider {
                 tx,
                 provider_pin,
                 model,
+                false,
                 false,
                 destination,
             )

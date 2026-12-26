@@ -344,6 +344,7 @@ pub(super) async fn run_stream_with_retries(
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
     responses_api: bool,
+    profile_api_responses: bool,
     destination: Option<UsageDestination>,
 ) {
     let mut last_error = None;
@@ -423,6 +424,7 @@ pub(super) async fn run_stream_with_retries(
             Arc::clone(&provider_pin),
             model.clone(),
             responses_api,
+            profile_api_responses,
             &mut spend,
         )
         .await;
@@ -513,6 +515,7 @@ async fn stream_response(
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     model: String,
     responses_api: bool,
+    profile_api_responses: bool,
     spend: &mut AttemptUsage,
 ) -> Result<()> {
     use jcode_message_types::ConnectionPhase;
@@ -554,6 +557,17 @@ async fn stream_response(
     }
     req = apply_opencode_session_header(req, &api_base, conversation_id);
     req = apply_grok_cli_turn_headers(req, &auth, &model, conversation_id);
+    if profile_api_responses
+        && !azure_responses
+        && !auth.has_header("session-id")
+        && let Some(session_id) = request
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        && let Ok(header_value) = HeaderValue::from_str(session_id)
+    {
+        req = req.header("session-id", header_value);
+    }
 
     // Clone only headers and transport, before serializing the (possibly very
     // large) conversation. Taking this builder makes the correction single-use.

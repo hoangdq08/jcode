@@ -115,6 +115,7 @@ async fn mock_chat_with_headers(
                 pin,
                 "test/model".into(),
                 false,
+                false,
                 &mut AttemptUsage::default(),
             )
             .await
@@ -134,6 +135,7 @@ async fn mock_chat_with_headers(
                 tx,
                 pin,
                 "test/model".into(),
+                false,
                 false,
                 None,
             )
