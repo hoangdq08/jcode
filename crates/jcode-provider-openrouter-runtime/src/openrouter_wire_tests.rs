@@ -1105,12 +1105,21 @@ fn spawn_scripted_responses_server(
 }
 
 fn ok_responses_http() -> String {
+    ok_responses_http_with_headers(&[])
+}
+
+fn ok_responses_http_with_headers(extra_headers: &[(&str, &str)]) -> String {
     let body = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    )
+    let mut headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    headers.push_str("Connection: close\r\n\r\n");
+    headers.push_str(body);
+    headers
 }
 
 fn spawn_multi_response_chat_server(
@@ -1144,7 +1153,7 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let _lock = ENV_LOCK.lock();
     let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
     let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
-    let (base_url, captured) = spawn_multi_response_chat_server(4);
+    let (base_url, captured) = spawn_multi_response_chat_server(5);
     let profile = named_profile_with_api(base_url, Some("responses"));
     let provider = OpenRouterProvider::new_named_openai_compatible("resp-session", &profile)
         .expect("profile should initialize");
@@ -1168,10 +1177,15 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
         vec![fallback_id.clone()]
     );
 
-    // 2. set_session_id updates both prompt_cache_key and session-id header;
-    // empty/whitespace calls are ignored.
+    // 2. set_session_id derives a deterministic UUID v5 for non-UUID session IDs
+    // (never leaking raw `session_*` names) and ignores empty/whitespace calls.
     provider.set_session_id("  session_xingchi_123  ");
     provider.set_session_id("   ");
+    let expected_parent = responses_session_uuid("session_xingchi_123");
+    let parsed_parent = uuid::Uuid::parse_str(&expected_parent).expect("valid UUID");
+    assert_eq!(parsed_parent.get_version_num(), 5);
+    assert_ne!(expected_parent, "session_xingchi_123");
+    assert!(!expected_parent.contains("session_"));
     let mut stream = provider
         .complete(&[Message::user("second")], &[], "test", None)
         .await
@@ -1182,10 +1196,10 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let raw2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     let body2: serde_json::Value =
         serde_json::from_str(raw2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body2["prompt_cache_key"], "session_xingchi_123");
+    assert_eq!(body2["prompt_cache_key"], expected_parent);
     assert_eq!(
         header_values_ci(&raw2, "session-id"),
-        vec!["session_xingchi_123".to_string()]
+        vec![expected_parent.clone()]
     );
 
     // 3. fork() starts with its own isolated identity and mutating the fork
@@ -1202,12 +1216,14 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let body3: serde_json::Value =
         serde_json::from_str(raw3.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let fork_default = body3["prompt_cache_key"].as_str().unwrap().to_string();
-    assert_ne!(fork_default, "session_xingchi_123");
+    assert!(uuid::Uuid::parse_str(&fork_default).is_ok(), "{fork_default}");
+    assert_ne!(fork_default, expected_parent);
     assert_ne!(fork_default, fallback_id);
     assert_eq!(header_values_ci(&raw3, "session-id"), vec![fork_default]);
 
     fork.set_session_id("session_child_456");
-    assert_eq!(provider.responses_session_id(), "session_xingchi_123");
+    let expected_child = responses_session_uuid("session_child_456");
+    assert_eq!(provider.responses_session_id(), expected_parent);
     let mut stream = fork
         .complete(&[Message::user("fork-bound")], &[], "test", None)
         .await
@@ -1218,10 +1234,29 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let raw4 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     let body4: serde_json::Value =
         serde_json::from_str(raw4.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body4["prompt_cache_key"], "session_child_456");
+    assert_eq!(body4["prompt_cache_key"], expected_child);
     assert_eq!(
         header_values_ci(&raw4, "session-id"),
-        vec!["session_child_456".to_string()]
+        vec![expected_child]
+    );
+
+    // 4. An already-valid UUID session ID is preserved verbatim (normalized).
+    let existing_uuid = "0195a3f1-1234-7000-8000-abcdef123456";
+    fork.set_session_id(existing_uuid);
+    let mut stream = fork
+        .complete(&[Message::user("fork-uuid")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw5 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body5: serde_json::Value =
+        serde_json::from_str(raw5.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body5["prompt_cache_key"], existing_uuid);
+    assert_eq!(
+        header_values_ci(&raw5, "session-id"),
+        vec![existing_uuid.to_string()]
     );
 }
 
@@ -1276,18 +1311,25 @@ async fn named_profile_api_responses_respects_overrides_and_invalid_header_value
     let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     let body: serde_json::Value =
         serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(body["prompt_cache_key"], "session_body_id");
+    assert_eq!(
+        body["prompt_cache_key"],
+        responses_session_uuid("session_body_id")
+    );
     assert_eq!(
         header_values_ci(&raw, "session-id"),
         vec!["pinned-header-id".to_string()]
     );
 
-    // 3. Invalid HTTP header bytes in session_id skip session-id header safely.
+    // 3. Invalid HTTP header bytes in extra_body prompt_cache_key skip session-id header safely,
+    // while invalid bytes passed to set_session_id are hashed to a valid UUID.
     let (base_url, captured) = spawn_multi_response_chat_server(1);
-    let profile = named_profile_with_api(base_url, Some("responses"));
+    let mut profile = named_profile_with_api(base_url, Some("responses"));
+    profile.extra_body = Some(serde_json::json!({
+        "store": false,
+        "prompt_cache_key": "bad\r\nvalue"
+    }));
     let provider = OpenRouterProvider::new_named_openai_compatible("resp-invalid-hdr", &profile)
         .expect("profile should initialize");
-    provider.set_session_id("bad\r\nvalue");
     let mut stream = provider
         .complete(&[Message::user("hello")], &[], "test", None)
         .await
@@ -1297,6 +1339,22 @@ async fn named_profile_api_responses_respects_overrides_and_invalid_header_value
     }
     let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(header_values_ci(&raw, "session-id").is_empty(), "{raw}");
+
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-hashed-hdr", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("bad\r\nvalue");
+    let expected_hashed = responses_session_uuid("bad\r\nvalue");
+    let mut stream = provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(header_values_ci(&raw, "session-id"), vec![expected_hashed]);
 
     // 4. Null or non-string extra_body prompt_cache_key omits session-id header.
     for override_value in [serde_json::Value::Null, serde_json::json!(123)] {
@@ -1397,15 +1455,203 @@ async fn named_profile_api_responses_preserves_session_affinity_across_retries()
     while let Some(event) = stream.next().await {
         let _ = event;
     }
+    let expected_retry_id = responses_session_uuid("session_retry_stable");
     let attempt1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     let attempt2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
     for raw in [attempt1, attempt2] {
         let body: serde_json::Value =
             serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body["prompt_cache_key"], "session_retry_stable");
+        assert_eq!(body["prompt_cache_key"], expected_retry_id);
         assert_eq!(
             header_values_ci(&raw, "session-id"),
-            vec!["session_retry_stable".to_string()]
+            vec![expected_retry_id.clone()]
         );
+    }
+}
+
+#[tokio::test]
+async fn named_profile_api_responses_echoes_and_isolates_turn_state() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+    let (base_url, captured) = spawn_scripted_responses_server(vec![
+        ok_responses_http_with_headers(&[("x-codex-turn-state", "state-turn-1")]),
+        ok_responses_http_with_headers(&[("x-codex-turn-state", "state-turn-2")]),
+        ok_responses_http(),
+        ok_responses_http_with_headers(&[("x-codex-turn-state", "state-fork-1")]),
+        ok_responses_http(),
+        ok_responses_http(),
+    ]);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-turn-state", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_alpha");
+
+    // Turn 1: no turn-state yet; captures `state-turn-1`.
+    let mut stream = provider
+        .complete(&[Message::user("turn-1")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&raw1, "x-codex-turn-state").is_empty(), "{raw1}");
+
+    // Turn 2: idempotent set_session_id preserves state; echoes `state-turn-1`, captures `state-turn-2`.
+    provider.set_session_id("session_alpha");
+    let mut stream = provider
+        .complete(&[Message::user("turn-2")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        header_values_ci(&raw2, "x-codex-turn-state"),
+        vec!["state-turn-1".to_string()]
+    );
+
+    // Turn 3: echoes `state-turn-2`; response omits header, so `state-turn-2` is retained.
+    let mut stream = provider
+        .complete(&[Message::user("turn-3")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw3 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        header_values_ci(&raw3, "x-codex-turn-state"),
+        vec!["state-turn-2".to_string()]
+    );
+
+    // Fork starts with clean turn-state and never alters parent.
+    let fork = provider.fork();
+    let mut stream = fork
+        .complete(&[Message::user("fork-1")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw4 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&raw4, "x-codex-turn-state").is_empty(), "{raw4}");
+
+    // Parent still sends `state-turn-2`.
+    let mut stream = provider
+        .complete(&[Message::user("turn-4")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw5 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        header_values_ci(&raw5, "x-codex-turn-state"),
+        vec!["state-turn-2".to_string()]
+    );
+
+    // Switching to a new session clears prior turn-state.
+    provider.set_session_id("session_beta");
+    let mut stream = provider
+        .complete(&[Message::user("turn-5")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let raw6 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&raw6, "x-codex-turn-state").is_empty(), "{raw6}");
+}
+
+#[tokio::test]
+async fn named_profile_api_responses_turn_state_ignores_errors_pinned_headers_and_chat_routes() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+
+    // 1. Non-2xx response header is ignored; 200 retry captures state for the next turn.
+    let retryable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nx-codex-turn-state: poison-from-503\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string();
+    let (base_url, captured) = spawn_scripted_responses_server(vec![
+        retryable,
+        ok_responses_http_with_headers(&[("x-codex-turn-state", "good-after-retry")]),
+        ok_responses_http(),
+    ]);
+    let profile = named_profile_with_api(base_url, Some("responses"));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-ts-retry", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_retry_ts");
+    let mut stream = provider
+        .complete(&[Message::user("turn-1")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let attempt1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(header_values_ci(&attempt1, "x-codex-turn-state").is_empty());
+    assert!(header_values_ci(&attempt2, "x-codex-turn-state").is_empty());
+
+    let mut stream = provider
+        .complete(&[Message::user("turn-2")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let turn2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        header_values_ci(&turn2, "x-codex-turn-state"),
+        vec!["good-after-retry".to_string()]
+    );
+
+    // 2. Pinned x-codex-turn-state in profile config is not duplicated.
+    let (base_url, captured) = spawn_scripted_responses_server(vec![
+        ok_responses_http_with_headers(&[("x-codex-turn-state", "server-state")]),
+        ok_responses_http(),
+    ]);
+    let mut profile = named_profile_with_api(base_url, Some("responses"));
+    profile
+        .headers
+        .insert("x-codex-turn-state".into(), "pinned-state".into());
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-ts-pinned", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_pinned_ts");
+    for prompt in ["turn-1", "turn-2"] {
+        let mut stream = provider
+            .complete(&[Message::user(prompt)], &[], "test", None)
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            let _ = event;
+        }
+        let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            header_values_ci(&raw, "x-codex-turn-state"),
+            vec!["pinned-state".to_string()]
+        );
+    }
+
+    // 3. Chat Completions profile never captures or echoes x-codex-turn-state.
+    let chat_ok_with_ts = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: chat-ignored\r\nContent-Length: 14\r\nConnection: close\r\n\r\ndata: [DONE]\n\n".to_string();
+    let (base_url, captured) =
+        spawn_scripted_responses_server(vec![chat_ok_with_ts.clone(), chat_ok_with_ts]);
+    let profile = named_profile_with_api(base_url, None);
+    let provider = OpenRouterProvider::new_named_openai_compatible("chat-ts-ignore", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_chat_ts");
+    for prompt in ["turn-1", "turn-2"] {
+        let mut stream = provider
+            .complete(&[Message::user(prompt)], &[], "test", None)
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            let _ = event;
+        }
+        let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(header_values_ci(&raw, "x-codex-turn-state").is_empty(), "{raw}");
     }
 }

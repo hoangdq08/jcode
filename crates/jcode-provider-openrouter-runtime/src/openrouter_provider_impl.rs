@@ -1,5 +1,7 @@
 use super::opencode_go_responses::model_uses_responses_api;
-use super::openrouter_sse_stream::run_stream_with_retries;
+use super::openrouter_sse_stream::{
+    run_stream_with_retries, run_stream_with_retries_with_turn_state,
+};
 use super::*;
 use jcode_base::provider::{ModelCatalogRefreshSummary, summarize_model_catalog_refresh};
 
@@ -30,6 +32,10 @@ impl Provider for OpenRouterProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if current.as_deref() != Some(trimmed) {
             *current = Some(trimmed.to_owned());
+            *self
+                .responses_turn_state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
     }
 
@@ -338,6 +344,8 @@ impl Provider for OpenRouterProvider {
         let request_for_retries = request;
         let model_for_stream = model.clone();
         let profile_api_responses = self.profile_api_responses;
+        let responses_turn_state = profile_api_responses
+            .then(|| Arc::clone(&self.responses_turn_state));
         let provider_pin = Arc::clone(&self.provider_pin);
 
         tokio::spawn(async move {
@@ -350,7 +358,7 @@ impl Provider for OpenRouterProvider {
             {
                 return;
             }
-            run_stream_with_retries(
+            run_stream_with_retries_with_turn_state(
                 client,
                 api_base,
                 auth,
@@ -363,6 +371,7 @@ impl Provider for OpenRouterProvider {
                 model_for_stream,
                 responses_api,
                 profile_api_responses,
+                responses_turn_state,
                 destination,
             )
             .await;
@@ -911,6 +920,7 @@ impl Provider for OpenRouterProvider {
             // gets its own stable id.
             conversation_id: new_conversation_id(),
             session_id: StdRwLock::new(None),
+            responses_turn_state: Arc::new(StdRwLock::new(None)),
             models_cache: Arc::clone(&self.models_cache),
             model_catalog_refresh: Arc::clone(&self.model_catalog_refresh),
             provider_routing: Arc::new(RwLock::new(

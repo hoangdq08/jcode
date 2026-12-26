@@ -338,6 +338,44 @@ pub(super) async fn run_stream_with_retries(
     auth: ProviderAuth,
     send_openrouter_headers: bool,
     conversation_id: String,
+    request: Value,
+    azure_responses: bool,
+    tx: mpsc::Sender<Result<StreamEvent>>,
+    provider_pin: Arc<Mutex<Option<ProviderPin>>>,
+    model: String,
+    responses_api: bool,
+    profile_api_responses: bool,
+    destination: Option<UsageDestination>,
+) {
+    run_stream_with_retries_with_turn_state(
+        client,
+        api_base,
+        auth,
+        send_openrouter_headers,
+        conversation_id,
+        request,
+        azure_responses,
+        tx,
+        provider_pin,
+        model,
+        responses_api,
+        profile_api_responses,
+        None,
+        destination,
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream helpers thread transport, auth, request, event channel, and pin state explicitly"
+)]
+pub(super) async fn run_stream_with_retries_with_turn_state(
+    client: Client,
+    api_base: String,
+    auth: ProviderAuth,
+    send_openrouter_headers: bool,
+    conversation_id: String,
     mut request: Value,
     azure_responses: bool,
     tx: mpsc::Sender<Result<StreamEvent>>,
@@ -345,6 +383,7 @@ pub(super) async fn run_stream_with_retries(
     model: String,
     responses_api: bool,
     profile_api_responses: bool,
+    responses_turn_state: Option<ResponsesTurnState>,
     destination: Option<UsageDestination>,
 ) {
     let mut last_error = None;
@@ -425,6 +464,7 @@ pub(super) async fn run_stream_with_retries(
             model.clone(),
             responses_api,
             profile_api_responses,
+            responses_turn_state.clone(),
             &mut spend,
         )
         .await;
@@ -516,6 +556,7 @@ async fn stream_response(
     model: String,
     responses_api: bool,
     profile_api_responses: bool,
+    responses_turn_state: Option<ResponsesTurnState>,
     spend: &mut AttemptUsage,
 ) -> Result<()> {
     use jcode_message_types::ConnectionPhase;
@@ -557,16 +598,33 @@ async fn stream_response(
     }
     req = apply_opencode_session_header(req, &api_base, conversation_id);
     req = apply_grok_cli_turn_headers(req, &auth, &model, conversation_id);
-    if profile_api_responses
-        && !azure_responses
-        && !auth.has_header("session-id")
-        && let Some(session_id) = request
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        && let Ok(header_value) = HeaderValue::from_str(session_id)
-    {
-        req = req.header("session-id", header_value);
+    let responses_session_key = (profile_api_responses && !azure_responses)
+        .then(|| {
+            request
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+    if let Some(session_id) = responses_session_key.as_deref() {
+        if !auth.has_header("session-id")
+            && let Ok(header_value) = HeaderValue::from_str(session_id)
+        {
+            req = req.header("session-id", header_value);
+        }
+        if !auth.has_header("x-codex-turn-state")
+            && let Some(turn_state_slot) = responses_turn_state.as_ref()
+            && let Some(turn_state) = turn_state_slot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .filter(|(stored_key, _)| stored_key == session_id)
+                .map(|(_, state)| state.clone())
+            && let Ok(header_value) = HeaderValue::from_str(&turn_state)
+        {
+            req = req.header("x-codex-turn-state", header_value);
+        }
     }
 
     // Clone only headers and transport, before serializing the (possibly very
@@ -602,6 +660,20 @@ async fn stream_response(
         ));
 
         if response.status().is_success() {
+            if let Some(session_id) = responses_session_key.as_deref()
+                && let Some(turn_state_slot) = responses_turn_state.as_ref()
+                && let Some(next_turn_state) = response
+                    .headers()
+                    .get("x-codex-turn-state")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            {
+                *turn_state_slot
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((session_id.to_owned(), next_turn_state.to_owned()));
+            }
             break response;
         }
         let status = response.status();

@@ -841,9 +841,12 @@ pub struct OpenRouterProvider {
     /// Each provider instance (and each `fork()`) gets a fresh UUID.
     conversation_id: String,
     /// Bound Jcode session ID for named `api = "responses"` profiles, sent as
-    /// `prompt_cache_key` and the `session-id` header (falling back to
-    /// `conversation_id` until `set_session_id` is called).
+    /// `prompt_cache_key` and the `session-id` header as a deterministic UUID
+    /// (falling back to `conversation_id` until `set_session_id` is called).
     session_id: StdRwLock<Option<String>>,
+    /// Latest server-returned `x-codex-turn-state` header scoped to the active
+    /// `prompt_cache_key` for named `api = "responses"` profiles.
+    responses_turn_state: ResponsesTurnState,
     models_cache: Arc<RwLock<ModelsCache>>,
     model_catalog_refresh: Arc<Mutex<ModelCatalogRefreshState>>,
     /// Provider routing preferences
@@ -856,12 +859,23 @@ pub struct OpenRouterProvider {
     endpoint_refresh: Arc<Mutex<EndpointRefreshTracker>>,
 }
 
+pub(crate) type ResponsesTurnState = Arc<StdRwLock<Option<(String, String)>>>;
+
+pub(crate) fn responses_session_uuid(raw: &str) -> String {
+    if let Ok(parsed) = uuid::Uuid::parse_str(raw) {
+        parsed.hyphenated().to_string()
+    } else {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, raw.as_bytes()).to_string()
+    }
+}
+
 impl OpenRouterProvider {
     pub(crate) fn responses_session_id(&self) -> String {
         self.session_id
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_deref()
+            .map(responses_session_uuid)
             .unwrap_or_else(|| self.conversation_id.clone())
     }
 
@@ -1443,6 +1457,7 @@ impl OpenRouterProvider {
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
             session_id: StdRwLock::new(None),
+            responses_turn_state: Arc::new(StdRwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1702,6 +1717,7 @@ impl OpenRouterProvider {
             send_openrouter_headers,
             conversation_id: new_conversation_id(),
             session_id: StdRwLock::new(None),
+            responses_turn_state: Arc::new(StdRwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(provider_routing)),
@@ -1762,6 +1778,7 @@ impl OpenRouterProvider {
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
             session_id: StdRwLock::new(None),
+            responses_turn_state: Arc::new(StdRwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1830,6 +1847,7 @@ impl OpenRouterProvider {
             send_openrouter_headers: true,
             conversation_id: new_conversation_id(),
             session_id: StdRwLock::new(None),
+            responses_turn_state: Arc::new(StdRwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(Self::parse_provider_routing())),
@@ -2040,6 +2058,7 @@ impl OpenRouterProvider {
                 send_openrouter_headers: true,
                 conversation_id: new_conversation_id(),
                 session_id: StdRwLock::new(None),
+                responses_turn_state: Arc::new(StdRwLock::new(None)),
                 models_cache: Arc::new(RwLock::new(ModelsCache::default())),
                 model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
                 provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
