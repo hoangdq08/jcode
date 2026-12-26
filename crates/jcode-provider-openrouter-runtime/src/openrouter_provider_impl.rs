@@ -275,6 +275,8 @@ impl Provider for OpenRouterProvider {
             }
         }
 
+        let auth = (self.auth)()?;
+
         // OpenCode Go exposes a small model-specific subset through the
         // Responses API. Build that protocol after the generic chat request so
         // provider-only fields cannot leak into `/responses`; configured extra
@@ -291,6 +293,11 @@ impl Provider for OpenRouterProvider {
             );
             if self.profile_api_responses {
                 request["prompt_cache_key"] = Value::String(self.responses_session_id());
+                if auth.is_codex_cli_profile() {
+                    request["tool_choice"] = Value::String("auto".to_string());
+                    request["parallel_tool_calls"] = Value::Bool(true);
+                    request["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+                }
             }
             if let Some(extra) = self.extra_body.as_ref()
                 && let Some(request_obj) = request.as_object_mut()
@@ -337,7 +344,6 @@ impl Provider for OpenRouterProvider {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
         let client = self.client.clone();
         let api_base = self.api_base.clone();
-        let auth = (self.auth)()?;
         let destination = self.usage_destination(&auth);
         let send_openrouter_headers = self.send_openrouter_headers;
         let conversation_id = self.conversation_id.clone();

@@ -508,6 +508,27 @@ impl ProviderAuth {
         }
     }
 
+    fn header_value(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::WithHeaders { auth, headers } => headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .or_else(|| auth.header_value(name)),
+            Self::HeaderValue {
+                header_name, value, ..
+            } if header_name.as_str().eq_ignore_ascii_case(name) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_codex_cli_profile(&self) -> bool {
+        self.header_value("originator")
+            .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("codex_"))
+            || self
+                .header_value("user-agent")
+                .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("codex_"))
+    }
+
     fn label(&self) -> &str {
         match self {
             Self::WithHeaders { auth, .. } => auth.label(),

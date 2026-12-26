@@ -1655,3 +1655,139 @@ async fn named_profile_api_responses_turn_state_ignores_errors_pinned_headers_an
         assert!(header_values_ci(&raw, "x-codex-turn-state").is_empty(), "{raw}");
     }
 }
+
+#[tokio::test]
+async fn codex_cli_responses_profile_matches_codex_headers_and_body_without_leaking_to_generic_profiles() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
+
+    // 1. Codex CLI profile sends full Codex headers & body fields, keeping turn_id stable on retry.
+    let retryable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string();
+    let (base_url, captured) = spawn_scripted_responses_server(vec![
+        retryable,
+        ok_responses_http(),
+        ok_responses_http(),
+    ]);
+    let mut profile = named_profile_with_api(base_url, Some("responses"));
+    profile.headers.insert(
+        "User-Agent".into(),
+        "codex_cli_rs/0.180.0 (Mac OS 15.0; arm64)".into(),
+    );
+    profile
+        .headers
+        .insert("originator".into(), "codex_cli_rs".into());
+    profile.extra_body = Some(serde_json::json!({ "store": false }));
+    let provider = OpenRouterProvider::new_named_openai_compatible("resp-codex-parity", &profile)
+        .expect("profile should initialize");
+    provider.set_session_id("session_codex_parity");
+    let expected_uuid = responses_session_uuid("session_codex_parity");
+
+    let mut stream = provider
+        .complete(&[Message::user("turn-1")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let attempt1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt2 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut turn1_id = None;
+    for raw in [&attempt1, &attempt2] {
+        assert_eq!(
+            header_values_ci(raw, "accept"),
+            vec!["text/event-stream".to_string()]
+        );
+        assert_eq!(
+            header_values_ci(raw, "session-id"),
+            vec![expected_uuid.clone()]
+        );
+        assert_eq!(
+            header_values_ci(raw, "thread-id"),
+            vec![expected_uuid.clone()]
+        );
+        assert_eq!(
+            header_values_ci(raw, "x-client-request-id"),
+            vec![expected_uuid.clone()]
+        );
+        assert_eq!(
+            header_values_ci(raw, "x-codex-window-id"),
+            vec![format!("{expected_uuid}:0")]
+        );
+        let meta_headers = header_values_ci(raw, "x-codex-turn-metadata");
+        assert_eq!(meta_headers.len(), 1);
+        let meta: serde_json::Value = serde_json::from_str(&meta_headers[0]).unwrap();
+        assert_eq!(meta["session_id"], expected_uuid);
+        assert_eq!(meta["thread_id"], expected_uuid);
+        assert_eq!(meta["window_id"], format!("{expected_uuid}:0"));
+        assert_eq!(meta["window_number"], 0);
+        assert_eq!(meta["request_kind"], "turn");
+        let tid = meta["turn_id"].as_str().unwrap().to_string();
+        assert!(uuid::Uuid::parse_str(&tid).is_ok(), "{tid}");
+        if let Some(prev) = &turn1_id {
+            assert_eq!(&tid, prev, "retries in same turn must preserve turn_id");
+        } else {
+            turn1_id = Some(tid);
+        }
+
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert_eq!(
+            body["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+        assert_eq!(body["store"], false);
+    }
+
+    // Turn 2 rotates turn_id while preserving session/thread/window headers.
+    let mut stream = provider
+        .complete(&[Message::user("turn-2")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let turn2_raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    let turn2_meta: serde_json::Value =
+        serde_json::from_str(&header_values_ci(&turn2_raw, "x-codex-turn-metadata")[0]).unwrap();
+    let turn2_id = turn2_meta["turn_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(turn2_id).is_ok());
+    assert_ne!(Some(turn2_id), turn1_id.as_deref());
+
+    // 2. Generic (non-Codex) named Responses profile gets Accept + session-id,
+    // without Codex-specific headers or body fields.
+    let (base_url, captured) = spawn_multi_response_chat_server(1);
+    let mut generic_profile = named_profile_with_api(base_url, Some("responses"));
+    generic_profile.headers.clear();
+    let generic_provider =
+        OpenRouterProvider::new_named_openai_compatible("resp-generic", &generic_profile)
+            .expect("profile should initialize");
+    generic_provider.set_session_id("session_generic");
+    let mut stream = generic_provider
+        .complete(&[Message::user("hello")], &[], "test", None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        let _ = event;
+    }
+    let generic_raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        header_values_ci(&generic_raw, "accept"),
+        vec!["text/event-stream".to_string()]
+    );
+    assert_eq!(header_values_ci(&generic_raw, "session-id").len(), 1);
+    assert!(header_values_ci(&generic_raw, "thread-id").is_empty());
+    assert!(header_values_ci(&generic_raw, "x-client-request-id").is_empty());
+    assert!(header_values_ci(&generic_raw, "x-codex-window-id").is_empty());
+    assert!(header_values_ci(&generic_raw, "x-codex-turn-metadata").is_empty());
+    let generic_body: serde_json::Value =
+        serde_json::from_str(generic_raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(generic_body.get("include").is_none(), "{generic_body}");
+    assert!(
+        generic_body.get("parallel_tool_calls").is_none(),
+        "{generic_body}"
+    );
+}

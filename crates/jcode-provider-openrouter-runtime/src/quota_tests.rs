@@ -117,6 +117,7 @@ async fn mock_chat_with_headers(
                 false,
                 false,
                 None,
+                None,
                 &mut AttemptUsage::default(),
             )
             .await

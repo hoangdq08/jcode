@@ -388,6 +388,7 @@ pub(super) async fn run_stream_with_retries_with_turn_state(
 ) {
     let mut last_error = None;
     let mut next_retry_delay = None;
+    let turn_id = uuid::Uuid::new_v4().to_string();
     let config = jcode_base::config::config();
     let max_retries = config.provider.max_retries.max(1);
     let can_adjust_limit = max_retries > 1
@@ -465,6 +466,7 @@ pub(super) async fn run_stream_with_retries_with_turn_state(
             responses_api,
             profile_api_responses,
             responses_turn_state.clone(),
+            Some(turn_id.as_str()),
             &mut spend,
         )
         .await;
@@ -557,6 +559,7 @@ async fn stream_response(
     responses_api: bool,
     profile_api_responses: bool,
     responses_turn_state: Option<ResponsesTurnState>,
+    turn_id: Option<&str>,
     spend: &mut AttemptUsage,
 ) -> Result<()> {
     use jcode_message_types::ConnectionPhase;
@@ -607,6 +610,9 @@ async fn stream_response(
                 .map(str::to_owned)
         })
         .flatten();
+    if profile_api_responses && !azure_responses && !auth.has_header("accept") {
+        req = req.header("accept", "text/event-stream");
+    }
     if let Some(session_id) = responses_session_key.as_deref() {
         if !auth.has_header("session-id")
             && let Ok(header_value) = HeaderValue::from_str(session_id)
@@ -624,6 +630,42 @@ async fn stream_response(
             && let Ok(header_value) = HeaderValue::from_str(&turn_state)
         {
             req = req.header("x-codex-turn-state", header_value);
+        }
+        if auth.is_codex_cli_profile() {
+            if !auth.has_header("thread-id")
+                && let Ok(header_value) = HeaderValue::from_str(session_id)
+            {
+                req = req.header("thread-id", header_value);
+            }
+            if !auth.has_header("x-client-request-id")
+                && let Ok(header_value) = HeaderValue::from_str(session_id)
+            {
+                req = req.header("x-client-request-id", header_value);
+            }
+            let window_id = format!("{session_id}:0");
+            if !auth.has_header("x-codex-window-id")
+                && let Ok(header_value) = HeaderValue::from_str(&window_id)
+            {
+                req = req.header("x-codex-window-id", header_value);
+            }
+            if !auth.has_header("x-codex-turn-metadata") {
+                let effective_turn_id = turn_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let metadata = serde_json::json!({
+                    "session_id": session_id,
+                    "thread_id": session_id,
+                    "turn_id": effective_turn_id,
+                    "window_id": window_id,
+                    "window_number": 0,
+                    "request_kind": "turn",
+                    "model": model,
+                })
+                .to_string();
+                if let Ok(header_value) = HeaderValue::from_str(&metadata) {
+                    req = req.header("x-codex-turn-metadata", header_value);
+                }
+            }
         }
     }
 
