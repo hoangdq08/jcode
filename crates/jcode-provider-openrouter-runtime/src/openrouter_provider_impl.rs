@@ -350,8 +350,8 @@ impl Provider for OpenRouterProvider {
         let request_for_retries = request;
         let model_for_stream = model.clone();
         let profile_api_responses = self.profile_api_responses;
-        let responses_turn_state = profile_api_responses
-            .then(|| Arc::clone(&self.responses_turn_state));
+        let responses_turn_state =
+            profile_api_responses.then(|| Arc::clone(&self.responses_turn_state));
         let provider_pin = Arc::clone(&self.provider_pin);
 
         tokio::spawn(async move {

@@ -1216,7 +1216,10 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let body3: serde_json::Value =
         serde_json::from_str(raw3.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let fork_default = body3["prompt_cache_key"].as_str().unwrap().to_string();
-    assert!(uuid::Uuid::parse_str(&fork_default).is_ok(), "{fork_default}");
+    assert!(
+        uuid::Uuid::parse_str(&fork_default).is_ok(),
+        "{fork_default}"
+    );
     assert_ne!(fork_default, expected_parent);
     assert_ne!(fork_default, fallback_id);
     assert_eq!(header_values_ci(&raw3, "session-id"), vec![fork_default]);
@@ -1235,10 +1238,7 @@ async fn named_profile_api_responses_sends_session_id_and_prompt_cache_key() {
     let body4: serde_json::Value =
         serde_json::from_str(raw4.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body4["prompt_cache_key"], expected_child);
-    assert_eq!(
-        header_values_ci(&raw4, "session-id"),
-        vec![expected_child]
-    );
+    assert_eq!(header_values_ci(&raw4, "session-id"), vec![expected_child]);
 
     // 4. An already-valid UUID session ID is preserved verbatim (normalized).
     let existing_uuid = "0195a3f1-1234-7000-8000-abcdef123456";
@@ -1496,7 +1496,10 @@ async fn named_profile_api_responses_echoes_and_isolates_turn_state() {
         let _ = event;
     }
     let raw1 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(header_values_ci(&raw1, "x-codex-turn-state").is_empty(), "{raw1}");
+    assert!(
+        header_values_ci(&raw1, "x-codex-turn-state").is_empty(),
+        "{raw1}"
+    );
 
     // Turn 2: idempotent set_session_id preserves state; echoes `state-turn-1`, captures `state-turn-2`.
     provider.set_session_id("session_alpha");
@@ -1537,7 +1540,10 @@ async fn named_profile_api_responses_echoes_and_isolates_turn_state() {
         let _ = event;
     }
     let raw4 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(header_values_ci(&raw4, "x-codex-turn-state").is_empty(), "{raw4}");
+    assert!(
+        header_values_ci(&raw4, "x-codex-turn-state").is_empty(),
+        "{raw4}"
+    );
 
     // Parent still sends `state-turn-2`.
     let mut stream = provider
@@ -1563,7 +1569,10 @@ async fn named_profile_api_responses_echoes_and_isolates_turn_state() {
         let _ = event;
     }
     let raw6 = captured.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(header_values_ci(&raw6, "x-codex-turn-state").is_empty(), "{raw6}");
+    assert!(
+        header_values_ci(&raw6, "x-codex-turn-state").is_empty(),
+        "{raw6}"
+    );
 }
 
 #[tokio::test]
@@ -1652,23 +1661,24 @@ async fn named_profile_api_responses_turn_state_ignores_errors_pinned_headers_an
             let _ = event;
         }
         let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(header_values_ci(&raw, "x-codex-turn-state").is_empty(), "{raw}");
+        assert!(
+            header_values_ci(&raw, "x-codex-turn-state").is_empty(),
+            "{raw}"
+        );
     }
 }
 
 #[tokio::test]
-async fn codex_cli_responses_profile_matches_codex_headers_and_body_without_leaking_to_generic_profiles() {
+async fn codex_cli_responses_profile_matches_codex_headers_and_body_without_leaking_to_generic_profiles()
+ {
     let _lock = ENV_LOCK.lock();
     let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
     let _extra_body = EnvVarGuard::remove("JCODE_OPENAI_EXTRA_BODY");
 
     // 1. Codex CLI profile sends full Codex headers & body fields, keeping turn_id stable on retry.
     let retryable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string();
-    let (base_url, captured) = spawn_scripted_responses_server(vec![
-        retryable,
-        ok_responses_http(),
-        ok_responses_http(),
-    ]);
+    let (base_url, captured) =
+        spawn_scripted_responses_server(vec![retryable, ok_responses_http(), ok_responses_http()]);
     let mut profile = named_profile_with_api(base_url, Some("responses"));
     profile.headers.insert(
         "User-Agent".into(),
